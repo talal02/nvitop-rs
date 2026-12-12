@@ -1,0 +1,22 @@
+[package]
+name = "nvitop-rs"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Fast Rust port of nvitop, the interactive NVIDIA-GPU process viewer"
+
+# Windows build has no dependencies: NVML loading (nvml.rs), host info (host_win.rs) and the console (term.rs) are raw Win32.
+# Other platforms use these crates instead.
+[dependencies]
+
+[target.'cfg(not(windows))'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crossterm = { version = "0.29", default-features = false, features = ["events"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system", "user"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
