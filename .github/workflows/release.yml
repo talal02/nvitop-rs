@@ -2,29 +2,39 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch: # trial build: run by hand, publishes nothing
 permissions:
   contents: write
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
-          # the oldest hosted Ubuntu, so the binary runs on older glibc too
-          - os: ubuntu-22.04
+          # built inside Ubuntu 20.04 (glibc 2.31), so the binary runs on that and anything newer
+          - os: ubuntu-latest
+            container: ubuntu:20.04
             asset: nvitop-rs-linux-x86_64
-          - os: ubuntu-22.04-arm
+          - os: ubuntu-24.04-arm
+            container: ubuntu:20.04
             asset: nvitop-rs-linux-arm64
           - os: windows-latest
             asset: nvitop-rs-windows-x86_64.exe
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     env:
       # no Visual C++ runtime needed on the user's machine
       RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-C target-feature=+crt-static' || '' }}
     steps:
+      # the container is bare: a compiler to link with, curl for rustup and the smoke test
+      - if: matrix.container
+        run: apt-get update && apt-get install -y --no-install-recommends build-essential curl ca-certificates
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release
       - run: cargo test --release
+      - if: runner.os == 'Linux'
+        run: tests/smoke.sh
       - run: cp target/release/nvitop-rs${{ startsWith(matrix.os, 'windows') && '.exe' || '' }} ${{ matrix.asset }}
         shell: bash
       - uses: actions/upload-artifact@v4
@@ -33,6 +43,7 @@ jobs:
           path: ${{ matrix.asset }}
   publish:
     needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

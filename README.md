@@ -46,7 +46,7 @@
 
 ## Quick start
 
-Download a binary for Windows or Linux (x86_64, arm64) from [Releases](https://github.com/talal02/nvitop-rs/releases) (on Linux, `chmod +x` it first), or build it:
+Download a binary for Windows or Linux (x86_64, arm64) from [Releases](https://github.com/talal02/nvitop-rs/releases) (Linux: Ubuntu 20.04 or newer, or any distro with glibc 2.31+; `chmod +x` it first), or build it:
 
 ```bash
 git clone https://github.com/talal02/nvitop-rs
