@@ -12,7 +12,7 @@ description = "Fast Rust port of nvitop, the interactive NVIDIA-GPU process view
 [target.'cfg(not(windows))'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossterm = { version = "0.29", default-features = false, features = ["events"] }
-sysinfo = { version = "0.40", default-features = false, features = ["system", "user"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system", "user", "disk"] }
 
 [profile.release]
 opt-level = 3

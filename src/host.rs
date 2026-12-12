@@ -9,10 +9,53 @@ mod imp;
 
 pub use imp::*;
 
+/// Host memory in bytes plus percentages, psutil style.
+#[derive(Default, Clone, Copy)]
+pub struct MemInfo {
+    pub total: u64,
+    pub used: u64,
+    pub free: u64,
+    pub pct: f64,
+    pub swap_total: u64,
+    pub swap_used: u64,
+    pub swap_free: u64,
+    pub swap_pct: f64,
+    pub uptime: u64,
+}
+
+/// One row of the system process table (for the tree view).
+pub struct ProcNode {
+    pub pid: u32,
+    pub ppid: u32,
+    pub threads: u32,
+}
+
+pub struct NetIo {
+    pub name: String,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+}
+
+pub struct DiskIo {
+    pub name: String,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+}
+
+pub struct DiskUse {
+    pub mount: String,
+    pub total: u64,
+    pub used: u64,
+    pub free: u64,
+}
+
 pub struct ProcInfo {
     pub user: String,
     pub cpu: f64,
     pub mem_pct: f64,
+    pub rss: u64,
     pub secs: Option<u64>,
     pub command: String,
     pub noperm: bool,

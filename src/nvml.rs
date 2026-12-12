@@ -130,6 +130,25 @@ pub struct Nvml {
     compute_procs: ProcFn,
     graphics_procs: ProcFn,
     proc_util: unsafe extern "C" fn(Dev, *mut Sample, *mut c_uint, c_ulonglong) -> c_int,
+    // Optional: absent on old drivers or unsupported hardware, the matching getters then return None.
+    uuid: Option<unsafe extern "C" fn(Dev, *mut c_char, c_uint) -> c_int>,
+    encoder: Option<unsafe extern "C" fn(Dev, *mut c_uint, *mut c_uint) -> c_int>,
+    decoder: Option<unsafe extern "C" fn(Dev, *mut c_uint, *mut c_uint) -> c_int>,
+    pcie: Option<unsafe extern "C" fn(Dev, c_uint, *mut c_uint) -> c_int>,
+    mig_mode: Option<unsafe extern "C" fn(Dev, *mut c_uint, *mut c_uint) -> c_int>,
+    mig_max: Option<F<*mut c_uint>>,
+    mig_by_index: Option<unsafe extern "C" fn(Dev, c_uint, *mut Dev) -> c_int>,
+    gi_id: Option<F<*mut c_uint>>,
+    ci_id: Option<F<*mut c_uint>>,
+    bar1: Option<F<*mut Bar1>>,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct Bar1 {
+    pub total: u64,
+    pub free: u64,
+    pub used: u64,
 }
 
 fn cstr(b: &[c_char]) -> String {
@@ -154,6 +173,7 @@ impl Nvml {
             .ok_or("NVML shared library not found (is the NVIDIA driver installed?)")?;
         unsafe {
             macro_rules! s { ($n:literal) => { *lib.get($n).map_err(|e| e.to_string())? }; }
+            macro_rules! o { ($n:literal) => { lib.get($n).ok().map(|f| *f) }; }
             let init: unsafe extern "C" fn() -> c_int = s!(b"nvmlInit_v2\0");
             let me = Nvml {
                 shutdown: s!(b"nvmlShutdown\0"),
@@ -189,6 +209,16 @@ impl Nvml {
                     .or_else(|_| lib.get(b"nvmlDeviceGetGraphicsRunningProcesses_v2\0"))
                     .map_err(|e| e.to_string())?,
                 proc_util: s!(b"nvmlDeviceGetProcessUtilization\0"),
+                uuid: o!(b"nvmlDeviceGetUUID\0"),
+                encoder: o!(b"nvmlDeviceGetEncoderUtilization\0"),
+                decoder: o!(b"nvmlDeviceGetDecoderUtilization\0"),
+                pcie: o!(b"nvmlDeviceGetPcieThroughput\0"),
+                mig_mode: o!(b"nvmlDeviceGetMigMode\0"),
+                mig_max: o!(b"nvmlDeviceGetMaxMigDeviceCount\0"),
+                mig_by_index: o!(b"nvmlDeviceGetMigDeviceHandleByIndex\0"),
+                gi_id: o!(b"nvmlDeviceGetGpuInstanceId\0"),
+                ci_id: o!(b"nvmlDeviceGetComputeInstanceId\0"),
+                bar1: o!(b"nvmlDeviceGetBAR1MemoryInfo\0"),
                 _lib: lib,
             };
             match init() {
@@ -262,6 +292,54 @@ impl Nvml {
     }
     pub fn compute_mode(&self, d: Dev) -> Option<u32> {
         get(|p| unsafe { (self.compute_mode)(d, p) })
+    }
+
+    pub fn uuid(&self, d: Dev) -> Option<String> {
+        let mut b = [0 as c_char; 96];
+        (unsafe { self.uuid?(d, b.as_mut_ptr(), 96) } == 0).then(|| cstr(&b))
+    }
+    /// Encoder / decoder utilisation in percent.
+    pub fn encoder_util(&self, d: Dev) -> Option<u32> {
+        let (mut v, mut period) = (0, 0);
+        (unsafe { self.encoder?(d, &mut v, &mut period) } == 0).then_some(v)
+    }
+    pub fn decoder_util(&self, d: Dev) -> Option<u32> {
+        let (mut v, mut period) = (0, 0);
+        (unsafe { self.decoder?(d, &mut v, &mut period) } == 0).then_some(v)
+    }
+    /// PCIe throughput in KB/s over a 20 ms window; `rx` picks the direction.
+    pub fn pcie_throughput(&self, d: Dev, rx: bool) -> Option<u32> {
+        let mut v = 0;
+        (unsafe { self.pcie?(d, rx as c_uint, &mut v) } == 0).then_some(v)
+    }
+    pub fn bar1(&self, d: Dev) -> Option<Bar1> {
+        let mut b = Bar1::default();
+        (unsafe { self.bar1?(d, &mut b) } == 0).then_some(b)
+    }
+    /// `Some(true)` when MIG mode is currently enabled, `None` when the device has no MIG support.
+    pub fn mig_enabled(&self, d: Dev) -> Option<bool> {
+        let (mut cur, mut pend) = (0, 0);
+        (unsafe { self.mig_mode?(d, &mut cur, &mut pend) } == 0).then_some(cur == 1)
+    }
+    /// MIG child devices of a MIG-enabled physical device.
+    pub fn mig_devices(&self, d: Dev) -> Vec<Dev> {
+        let (Some(max), Some(by_index)) = (self.mig_max, self.mig_by_index) else { return Vec::new() };
+        let mut n = 0;
+        if unsafe { max(d, &mut n) } != 0 {
+            return Vec::new();
+        }
+        (0..n)
+            .filter_map(|i| {
+                let mut m = Dev(std::ptr::null_mut());
+                (unsafe { by_index(d, i, &mut m) } == 0).then_some(m)
+            })
+            .collect()
+    }
+    /// (GPU instance id, compute instance id) of a MIG device handle.
+    pub fn mig_ids(&self, d: Dev) -> Option<(u32, u32)> {
+        let (mut gi, mut ci) = (0, 0);
+        let ok = unsafe { self.gi_id?(d, &mut gi) == 0 && self.ci_id?(d, &mut ci) == 0 };
+        ok.then_some((gi, ci))
     }
 
     fn procs(&self, f: ProcFn, d: Dev) -> Vec<ProcInfo> {

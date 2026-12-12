@@ -12,11 +12,37 @@ pub enum Key {
     Home,
     End,
     Esc,
-    CtrlC,
+    Left,
+    Right,
+    Tab,
+    BackTab,
+    Enter,
+    F5,
+    Ctrl(char), // Ctrl-C arrives as a key (raw mode), like in curses
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum MouseKind {
+    Click,
+    ScrollUp,
+    ScrollDown,
+    ScrollLeft,
+    ScrollRight,
+}
+
+/// Mouse position is 0-based, relative to the visible window.
+#[derive(Clone, Copy)]
+pub struct Mouse {
+    pub x: u16,
+    pub y: u16,
+    pub kind: MouseKind,
+    pub ctrl: bool,
+    pub shift: bool,
 }
 
 pub enum Event {
     Key(Key),
+    Mouse(Mouse),
     Resize,
 }
 
@@ -29,7 +55,7 @@ pub fn write(s: &str) {
 
 #[cfg(windows)]
 mod imp {
-    use super::{Event, Key};
+    use super::{Event, Key, Mouse, MouseKind};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
     use std::time::{Duration, Instant};
@@ -63,6 +89,7 @@ mod imp {
     const STD_OUT: u32 = -11i32 as u32;
     static IN_MODE: AtomicU32 = AtomicU32::new(u32::MAX); // u32::MAX = not entered
     static OUT_MODE: AtomicU32 = AtomicU32::new(0);
+    static BUTTONS: AtomicU32 = AtomicU32::new(0); // previous mouse button state, to report presses only
 
     /// The console code page is not UTF-8 by default; the box-drawing characters need it.
     pub fn init_output() {
@@ -87,7 +114,8 @@ mod imp {
             IN_MODE.store(im, Relaxed);
             OUT_MODE.store(om, Relaxed);
             // input: no line editing/echo/Ctrl-C processing (Ctrl-C arrives as a key); output: ANSI escapes on
-            SetConsoleMode(hin, 0x0008); // ENABLE_WINDOW_INPUT
+            // ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS (the last one also turns quick-edit selection off)
+            SetConsoleMode(hin, 0x0008 | 0x0010 | 0x0080);
             SetConsoleMode(hout, om | 0x0001 | 0x0004); // PROCESSED_OUTPUT | VIRTUAL_TERMINAL_PROCESSING
         }
         super::write("\x1b[?1049h\x1b[?25l"); // alternate screen, hide cursor
@@ -106,7 +134,14 @@ mod imp {
         }
     }
 
-    /// Wait up to `timeout` for a key press or a window resize; `None` on timeout.
+    /// Window origin in buffer coordinates (mouse positions are buffer-relative).
+    fn origin() -> (i16, i16) {
+        let mut i = ScreenInfo::default();
+        unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUT), &mut i) };
+        (i.window[0], i.window[1])
+    }
+
+    /// Wait up to `timeout` for a key press, a mouse click / wheel turn or a window resize; `None` on timeout.
     pub fn poll(timeout: Duration) -> Option<Event> {
         let end = Instant::now() + timeout;
         let hin = unsafe { GetStdHandle(STD_IN) };
@@ -122,12 +157,36 @@ mod imp {
             }
             match rec.kind {
                 4 => return Some(Event::Resize), // WINDOW_BUFFER_SIZE_EVENT
+                2 => {
+                    // MOUSE_EVENT: COORD @0, button state @4, control keys @8, event flags @12
+                    let (x, y) = (i16::from_ne_bytes([rec.data[0], rec.data[1]]), i16::from_ne_bytes([rec.data[2], rec.data[3]]));
+                    let buttons = u32::from_ne_bytes(rec.data[4..8].try_into().unwrap());
+                    let ctl = u32::from_ne_bytes(rec.data[8..12].try_into().unwrap());
+                    let flags = u32::from_ne_bytes(rec.data[12..16].try_into().unwrap());
+                    let kind = match flags {
+                        0 if buttons & 1 != 0 && BUTTONS.swap(buttons, Relaxed) & 1 == 0 => MouseKind::Click,
+                        4 => if (buttons as i32) > 0 { MouseKind::ScrollUp } else { MouseKind::ScrollDown }, // delta in the high word
+                        8 => if (buttons as i32) > 0 { MouseKind::ScrollRight } else { MouseKind::ScrollLeft },
+                        _ => {
+                            BUTTONS.store(buttons, Relaxed);
+                            continue;
+                        }
+                    };
+                    let (ox, oy) = origin();
+                    return Some(Event::Mouse(Mouse { x: (x - ox).max(0) as u16, y: (y - oy).max(0) as u16, kind, ctrl: ctl & 0x0C != 0, shift: ctl & 0x10 != 0 }));
+                }
                 1 if i32::from_ne_bytes(rec.data[0..4].try_into().unwrap()) != 0 => {
                     // KEY_EVENT, key down: virtual key at offset 6, UTF-16 char at offset 10
                     let vk = u16::from_ne_bytes([rec.data[6], rec.data[7]]);
                     let ch = u16::from_ne_bytes([rec.data[10], rec.data[11]]);
+                    let shift = u32::from_ne_bytes(rec.data[12..16].try_into().unwrap()) & 0x10 != 0;
                     let key = match (vk, ch) {
-                        (_, 3) => Key::CtrlC,
+                        (0x09, _) => if shift { Key::BackTab } else { Key::Tab },
+                        (0x0D, _) => Key::Enter,
+                        (0x25, _) => Key::Left,
+                        (0x27, _) => Key::Right,
+                        (0x74, _) => Key::F5,
+                        (_, c @ 1..=26) => Key::Ctrl((b'a' + c as u8 - 1) as char),
                         (0x26, _) => Key::Up,
                         (0x28, _) => Key::Down,
                         (0x21, _) => Key::PageUp,
@@ -151,7 +210,7 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use super::{Event, Key};
+    use super::{Event, Key, Mouse, MouseKind};
     use crossterm::{cursor, event as ev, execute, terminal};
     use std::time::Duration;
 
@@ -162,11 +221,11 @@ mod imp {
     }
 
     pub fn enter() -> bool {
-        terminal::enable_raw_mode().is_ok() && execute!(std::io::stdout(), terminal::EnterAlternateScreen, cursor::Hide).is_ok()
+        terminal::enable_raw_mode().is_ok() && execute!(std::io::stdout(), terminal::EnterAlternateScreen, cursor::Hide, ev::EnableMouseCapture).is_ok()
     }
 
     pub fn restore() {
-        let _ = execute!(std::io::stdout(), cursor::Show, terminal::LeaveAlternateScreen);
+        let _ = execute!(std::io::stdout(), ev::DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }
 
@@ -179,11 +238,29 @@ mod imp {
             }
             match ev::read() {
                 Ok(ev::Event::Resize(..)) => return Some(Event::Resize),
+                Ok(ev::Event::Mouse(m)) => {
+                    let kind = match m.kind {
+                        ev::MouseEventKind::Down(ev::MouseButton::Left) => MouseKind::Click,
+                        ev::MouseEventKind::ScrollUp => MouseKind::ScrollUp,
+                        ev::MouseEventKind::ScrollDown => MouseKind::ScrollDown,
+                        ev::MouseEventKind::ScrollLeft => MouseKind::ScrollLeft,
+                        ev::MouseEventKind::ScrollRight => MouseKind::ScrollRight,
+                        _ => continue,
+                    };
+                    let (ctrl, shift) = (m.modifiers.contains(ev::KeyModifiers::CONTROL), m.modifiers.contains(ev::KeyModifiers::SHIFT));
+                    return Some(Event::Mouse(Mouse { x: m.column, y: m.row, kind, ctrl, shift }));
+                }
                 Ok(ev::Event::Key(k)) if k.kind == ev::KeyEventKind::Press => {
                     use ev::KeyCode as C;
                     let key = match k.code {
-                        C::Char('c') if k.modifiers.contains(ev::KeyModifiers::CONTROL) => Key::CtrlC,
+                        C::Char(c) if k.modifiers.contains(ev::KeyModifiers::CONTROL) => Key::Ctrl(c.to_ascii_lowercase()),
                         C::Char(c) => Key::Char(c),
+                        C::Left => Key::Left,
+                        C::Right => Key::Right,
+                        C::Tab => Key::Tab,
+                        C::BackTab => Key::BackTab,
+                        C::Enter => Key::Enter,
+                        C::F(5) => Key::F5,
                         C::Up => Key::Up,
                         C::Down => Key::Down,
                         C::PageUp => Key::PageUp,

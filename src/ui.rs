@@ -1,13 +1,25 @@
-//! Rendering (device / host / process panels) and the live monitor loop. Layout ported from nvitop's panels.
+//! Rendering of the three panels (device / host / process) in full and compact form. Layout ported from nvitop's panels.
+//! Everything here is pure: a `Frame` plus view settings in, lines of text (with ANSI colours) out.
+use crate::collect::{dev_label, Ctx, DevId, Frame, Gpu, Proc};
 use crate::fmt::*;
-use crate::nvml::{Dev, Nvml};
-use crate::{collect, host, Ctx, Frame, Gpu, Proc};
-use crate::term::{self, Event, Key};
-use std::fmt::Write;
-use std::time::{Duration, Instant};
+use crate::graph::{self, Graph};
+use crate::host;
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
-const GPU_TH: (f64, f64) = (10.0, 75.0);
-const MEM_TH: (f64, f64) = (10.0, 80.0);
+/// Loading-intensity thresholds `(light/moderate, moderate/heavy)` for GPU utilisation and memory (`--gpu-util-thresh`, `--mem-util-thresh`).
+static THRESHOLDS: OnceLock<[(f64, f64); 2]> = OnceLock::new();
+
+pub fn set_thresholds(gpu: (u32, u32), mem: (u32, u32)) {
+    let _ = THRESHOLDS.set([(gpu.0 as f64, gpu.1 as f64), (mem.0 as f64, mem.1 as f64)]);
+}
+pub fn gpu_th() -> (f64, f64) {
+    THRESHOLDS.get().map_or((10.0, 75.0), |t| t[0])
+}
+pub fn mem_th() -> (f64, f64) {
+    THRESHOLDS.get().map_or((10.0, 80.0), |t| t[1])
+}
+
 const LEVEL: [&str; 3] = ["32", "33", "31"]; // light / moderate / heavy -> green / yellow / red
 
 fn lvl(v: Option<f64>, th: (f64, f64)) -> usize {
@@ -19,7 +31,7 @@ fn lvl(v: Option<f64>, th: (f64, f64)) -> usize {
     }
 }
 
-fn paint(s: &str, code: &str, on: bool) -> String {
+pub fn paint(s: &str, code: &str, on: bool) -> String {
     if on && !s.is_empty() { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
 }
 
@@ -30,6 +42,102 @@ fn opt_pct(v: Option<f64>) -> Pct {
 fn r1(x: f64) -> f64 {
     (x * 10.0).round_ties_even() / 10.0
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// state
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    Auto,
+    Full,
+    Compact,
+}
+
+/// A process on a device: the key selection, tags and the metrics screen use.
+pub type Sel = (DevId, u32);
+
+#[derive(Default)]
+pub struct UiState {
+    pub order: usize,
+    pub reverse: bool,
+    pub sel: Option<Sel>,
+    pub tagged: HashSet<Sel>,
+    pub mode_idx: usize, // 0 auto, 1 full, 2 compact
+    pub host_offset: isize,
+}
+
+impl UiState {
+    pub fn mode(&self) -> Mode {
+        [Mode::Auto, Mode::Full, Mode::Compact][self.mode_idx.min(2)]
+    }
+}
+
+/// How one frame should be drawn.
+#[derive(Clone, Copy)]
+pub struct Opts {
+    pub width: usize,
+    pub color: bool,
+    pub monitor: bool, // live view: help hint, history graphs, mode switching
+    pub rows: usize,   // terminal height (monitor only), decides compact layout in auto mode
+    pub ascii: bool,
+}
+
+impl Opts {
+    pub fn once(width: usize, color: bool) -> Self {
+        Opts { width, color, monitor: false, rows: usize::MAX, ascii: false }
+    }
+}
+
+/// Sample histories behind the graphs of the full host panel.
+pub struct Hist {
+    pub cpu: Graph,
+    pub mem: Graph,
+    pub swap: Graph,
+    pub avg_mem: Graph,
+    pub avg_util: Graph,
+    pub dev: Vec<(Graph, Graph)>, // (memory %, utilisation) per device, in `Frame::gpus` order
+}
+
+impl Hist {
+    pub fn new(n: usize) -> Self {
+        let g = |down| Graph::new(100.0, down, false, None, None);
+        Hist { cpu: g(false), mem: g(true), swap: g(false), avg_mem: g(false), avg_util: g(true), dev: (0..n).map(|_| (g(false), g(true))).collect() }
+    }
+
+    pub fn feed(&mut self, f: &Frame) {
+        self.cpu.add(Some(f.cpu));
+        self.mem.add(Some(f.mem.pct));
+        self.swap.add(Some(f.mem.swap_pct));
+        let (mut used, mut total, mut utils) = (0u64, 0u64, Vec::new());
+        for (g, h) in f.gpus.iter().zip(&mut self.dev) {
+            h.0.add(mem_pct(g));
+            h.1.add(g.gpu_util.map(f64::from));
+            if is_leaf(f, g) {
+                if let (Some(u), Some(t)) = (g.mem_used, g.mem_total) {
+                    (used, total) = (used + u, total + t);
+                }
+                utils.extend(g.gpu_util.map(f64::from));
+            }
+        }
+        self.avg_mem.add((total > 0).then(|| 100.0 * used as f64 / total as f64));
+        self.avg_util.add((!utils.is_empty()).then(|| utils.iter().sum::<f64>() / utils.len() as f64));
+    }
+}
+
+fn mem_pct(g: &Gpu) -> Option<f64> {
+    match (g.mem_used, g.mem_total) {
+        (Some(u), Some(t)) if t > 0 => Some(r1(100.0 * u as f64 / t as f64)),
+        _ => None,
+    }
+}
+
+/// Devices that own processes: MIG children, or physical devices without MIG children.
+fn is_leaf(f: &Frame, g: &Gpu) -> bool {
+    g.mig.is_some() || !f.gpus.iter().any(|o| o.idx == g.idx && o.mig.is_some())
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// device panel
 
 struct View<'a> {
     g: &'a Gpu,
@@ -44,10 +152,7 @@ struct View<'a> {
 
 fn view(g: &Gpu) -> View<'_> {
     let w = |v: Option<u32>| v.map_or(NA.to_string(), |v| format!("{}W", (v as f64 / 1000.0).round_ties_even() as u64));
-    let mem_pct = match (g.mem_used, g.mem_total) {
-        (Some(u), Some(t)) if t > 0 => Some(r1(100.0 * u as f64 / t as f64)),
-        _ => None,
-    };
+    let mem_pct = mem_pct(g);
     let pwr_pct = match (g.power, g.limit) {
         (Some(p), Some(l)) if l > 0 => Some(r1(100.0 * p as f64 / l as f64)),
         _ => None,
@@ -56,16 +161,86 @@ fn view(g: &Gpu) -> View<'_> {
         g,
         mem_pct,
         pwr_pct,
-        lv_mem: lvl(mem_pct, MEM_TH),
-        lv_bw: lvl(g.mem_util.map(f64::from), MEM_TH),
-        lv_gpu: lvl(g.gpu_util.map(f64::from), GPU_TH),
-        lv_pwr: lvl(pwr_pct, GPU_TH),
+        lv_mem: lvl(mem_pct, mem_th()),
+        lv_bw: lvl(g.mem_util.map(f64::from), mem_th()),
+        lv_gpu: lvl(g.gpu_util.map(f64::from), gpu_th()),
+        lv_pwr: lvl(pwr_pct, gpu_th()),
         power_status: format!("{} / {}", w(g.power), w(g.limit)),
     }
 }
 
-fn device_lines(f: &Frame, ctx: &Ctx, width: usize, color: bool) -> Vec<String> {
-    let mut lines = vec![host::local_time_string()];
+/// Colour code of a device row: green / yellow / red by the heavier of memory and GPU load.
+fn dev_color(g: &Gpu) -> &'static str {
+    let v = view(g);
+    LEVEL[v.lv_mem.max(v.lv_gpu)]
+}
+
+fn fan_str(f: Option<u32>) -> String {
+    match f {
+        Some(v) if v >= 100 => "MAX".into(),
+        v => pct_str_i(v),
+    }
+}
+
+fn tstr(s: Option<u64>) -> String {
+    s.map_or(NA.into(), |s| timedelta2human(s, false))
+}
+
+fn time_line(o: &Opts) -> String {
+    let t = host::local_time_string();
+    if !o.monitor {
+        return t;
+    }
+    let hint: Vec<char> = rjust("(Press h for help or q to quit)", 79).chars().collect();
+    let t: Vec<char> = t.chars().take(32).collect();
+    let mut s: String = t.iter().collect();
+    for (i, c) in hint.iter().enumerate().skip(t.len()) {
+        // `h` and `q` stand out like upstream's bold magenta italics
+        s.push_str(&if o.color && (i == 55 || i == 69) { format!("\x1b[1;3;35m{c}\x1b[0m") } else { c.to_string() });
+    }
+    s
+}
+
+/// Panel heights (device compact/full, with MIG rows) used to pick the layout in auto mode.
+struct Heights {
+    dev_compact: usize,
+    dev_full: usize,
+    proc_full: usize,
+}
+
+fn heights(f: &Frame) -> Heights {
+    let n = f.gpus.iter().filter(|g| g.mig.is_none()).count();
+    let migs = f.gpus.iter().filter(|g| g.mig.is_some()).count();
+    let mig_en = f.gpus.iter().filter(|g| g.mig.is_none() && f.gpus.iter().any(|o| o.idx == g.idx && o.mig.is_some())).count();
+    let (dev_compact, dev_full) = if n == 0 { (6, 6) } else { (4 + 2 * (n + 1) + migs + mig_en, 4 + 2 * (n + 1) + migs + mig_en + n + 1) };
+    let procs = f.procs.len();
+    let ndev = f.procs.iter().map(|p| p.dev.0).collect::<HashSet<_>>().len();
+    Heights { dev_compact, dev_full, proc_full: 1 + 6.max(5 + procs + ndev.saturating_sub(1)) }
+}
+
+/// (device compact, host compact, process compact) for this frame.
+pub fn layout(f: &Frame, st: &UiState, o: &Opts) -> (bool, bool, bool) {
+    if !o.monitor {
+        return (false, true, false);
+    }
+    let h = heights(f);
+    let (dc, pc) = match st.mode() {
+        Mode::Auto => {
+            let total = [h.dev_full + 12 + h.proc_full, h.dev_compact + 12 + h.proc_full, h.dev_compact + 2 + h.proc_full];
+            (o.rows < total[0], o.rows < total[2])
+        }
+        m => (m == Mode::Compact, m == Mode::Compact),
+    };
+    let host_compact = match st.mode() {
+        Mode::Auto => o.rows < h.dev_compact + 12 + h.proc_full,
+        m => m == Mode::Compact,
+    };
+    // ASCII mode has no braille graphs, so the host panel stays compact there
+    (dc, host_compact || o.ascii, pc)
+}
+
+fn device_lines(f: &Frame, ctx: &Ctx, o: &Opts, compact: bool, sel_dev: Option<u32>) -> Vec<String> {
+    let mut lines = vec![time_line(o)];
     let mut vi = vec![
         format!("NVITOP-RS {}", env!("CARGO_PKG_VERSION")),
         format!("Driver Version: {}", ctx.driver),
@@ -84,134 +259,302 @@ fn device_lines(f: &Frame, ctx: &Ctx, width: usize, color: bool) -> Vec<String> 
         lines.push(format!("╘{}╛", "═".repeat(77)));
         return lines;
     }
-    let model_hdr = if cfg!(windows) { "    TCC/WDDM " } else { "Persistence-M" };
+    let support_mig = f.gpus.iter().any(|g| g.mig_mode != NA);
     lines.push("├───────────────────────────────┬──────────────────────┬──────────────────────┤".into());
-    lines.push(format!("│ GPU  Name        {model_hdr}│ Bus-Id        Disp.A │ Volatile Uncorr. ECC │"));
-    lines.push("│ Fan  Temp  Perf  Pwr:Usage/Cap│         Memory-Usage │ GPU-Util  Compute M. │".into());
+    if compact {
+        lines.push("│ GPU Fan Temp Perf Pwr:Usg/Cap │         Memory-Usage │ GPU-Util  Compute M. │".into());
+    } else {
+        let model_hdr = if cfg!(windows) { "    TCC/WDDM " } else { "Persistence-M" };
+        let ecc_hdr = if support_mig { "MIG M.   Uncorr. ECC" } else { "Volatile Uncorr. ECC" };
+        lines.push(format!("│ GPU  Name        {model_hdr}│ Bus-Id        Disp.A │ {ecc_hdr} │"));
+        lines.push("│ Fan  Temp  Perf  Pwr:Usage/Cap│         Memory-Usage │ GPU-Util  Compute M. │".into());
+    }
     lines.push("╞═══════════════════════════════╪══════════════════════╪══════════════════════╡".into());
 
     let views: Vec<View> = f.gpus.iter().map(view).collect();
+    let short_cap = views.iter().all(|v| len(v.power_status.rsplit(" / ").next().unwrap_or("")) < 5);
     let sep = "├───────────────────────────────┼──────────────────────┼──────────────────────┤";
+    // (index into f.gpus, first data line, line count)
+    let mut plan: Vec<(usize, usize, usize)> = Vec::new();
     for (i, v) in views.iter().enumerate() {
         let g = v.g;
-        if i > 0 {
+        // a rule between devices, and between a MIG-enabled device and its MIG instances; none between MIG instances
+        if i > 0 && !(g.mig.is_some() && views[i - 1].g.mig.is_some() && views[i - 1].g.idx == g.idx) {
             lines.push(sep.into());
         }
         let mem = |x: Option<u64>| bytes2human(x, 1);
-        let rows = [
-            format!(
-                "│ {:>3}  {} {} │ {} {} │ {} │",
-                g.idx, ljust(&g.name, 19), rjust(&g.model, 4), ljust(&g.bus, 16), rjust(&g.display, 3), rjust(&g.ecc, 20)
-            ),
-            format!(
-                "│ {}  {}  {} {} │ {} │ {}  {} │",
-                rjust(&fan_str(g.fan), 3),
-                rjust(&g.temp.map_or(NA.into(), |t| format!("{t}C")), 4),
-                center(&g.pstate, 4),
-                rjust(&v.power_status, 13),
-                rjust(&format!("{} / {}", mem(g.mem_used), mem(g.mem_total)), 20),
-                rjust(&pct_str_i(g.gpu_util), 7),
-                rjust(&g.compute, 11)
-            ),
-        ];
-        let code = LEVEL[v.lv_mem.max(v.lv_gpu)];
+        let mem_usage = rjust(&format!("{} / {}", mem(g.mem_used), mem(g.mem_total)), 20);
+        let rows: Vec<String> = if let Some(m) = g.mig {
+            let bar1 = match (g.bar1_used, g.bar1_total) {
+                (u, Some(t)) if t > 0 => {
+                    let p = (100.0 * u.unwrap_or(0) as f64 / t as f64).round_ties_even() as u64;
+                    format!("{:>3}", if p >= 100 { "MAX".to_string() } else { format!("{p}%") })
+                }
+                _ => rjust(NA, 3),
+            };
+            let name = g.name.rsplit(' ').next().unwrap_or(&g.name).to_string(); // "NVIDIA A100 MIG 3g.20gb" -> "3g.20gb"
+            vec![format!(
+                "│{:>2}:{:<2}{} @ GI/CI:{:>2}/{:<2}│ {} │ BAR1: {} / {} │",
+                g.idx, m, rjust(&cut_string(&name, 12, "..", false), 12), g.gi.map_or(NA.into(), |x| x.to_string()), g.ci.map_or(NA.into(), |x| x.to_string()),
+                mem_usage, rjust(&bytes2human(g.bar1_used, 1), 8), bar1
+            )]
+        } else if compact {
+            let perf = if short_cap { rjust(&g.pstate, 3) } else { ljust(&g.pstate, 3) };
+            vec![format!(
+                "│ {:>3} {:>3} {:>4} {}{} │ {} │ {}  {} │",
+                g.idx, fan_str(g.fan), g.temp.map_or(NA.into(), |t| format!("{t}C")), perf, rjust(&v.power_status, 13),
+                mem_usage, rjust(&pct_str_i(g.gpu_util), 7), rjust(&g.compute, 11)
+            )]
+        } else {
+            let ecc = if support_mig { format!("{}  {}", rjust(&g.mig_mode.replace(NA, "N/A "), 8), rjust(&g.ecc, 10)) } else { rjust(&g.ecc, 20) };
+            vec![
+                format!(
+                    "│ {:>3}  {} {} │ {} {} │ {} │",
+                    g.idx, ljust(&cut_string(g.name.strip_prefix("NVIDIA ").unwrap_or(&g.name), 19, "..", true), 19), rjust(&g.model, 4), ljust(&g.bus, 16), rjust(&g.display, 3), ecc
+                ),
+                format!(
+                    "│ {}  {}  {} {} │ {} │ {}  {} │",
+                    rjust(&fan_str(g.fan), 3),
+                    rjust(&g.temp.map_or(NA.into(), |t| format!("{t}C")), 4),
+                    center(&g.pstate, 4),
+                    rjust(&v.power_status, 13),
+                    mem_usage,
+                    rjust(&pct_str_i(g.gpu_util), 7),
+                    rjust(&g.compute, 11)
+                ),
+            ]
+        };
+        // the physical device of the selected process is bold, every other one dim
+        let mut code = dev_color(g).to_string();
+        if let Some(sd) = sel_dev {
+            code = format!("{};{}", if g.idx == sd && g.mig.is_none() { "1" } else { "2" }, code);
+        }
+        plan.push((i, lines.len(), rows.len()));
         for r in rows {
-            lines.push(r.split('│').map(|c| paint(c, code, color)).collect::<Vec<_>>().join("│"));
+            lines.push(r.split('│').map(|c| paint(c, &code, o.color)).collect::<Vec<_>>().join("│"));
         }
     }
     lines.push("╘═══════════════════════════════╧══════════════════════╧══════════════════════╛".into());
-    if width >= 100 {
-        add_bars(&mut lines, &views, width - 79, color);
+    if o.width >= 100 {
+        add_bars(&mut lines, &views, &plan, o.width - 79, o.color, compact);
     }
     lines
 }
 
-fn tstr(s: Option<u64>) -> String {
-    s.map_or(NA.into(), |s| timedelta2human(s, false))
-}
-
-fn fan_str(f: Option<u32>) -> String {
-    match f {
-        Some(v) if v >= 100 => "MAX".into(),
-        v => pct_str_i(v),
-    }
-}
-
 /// Right-hand MEM/MBW/UTL/PWR bar charts, merged into the box-drawing frame of the left table.
-fn add_bars(lines: &mut [String], views: &[View], rem: usize, color: bool) {
-    let mut y = 7;
+fn add_bars(lines: &mut [String], views: &[View], plan: &[(usize, usize, usize)], rem: usize, color: bool, compact: bool) {
     let (lw, rw) = ((rem - 6 + 1) / 2 - 1, (rem - 6) / 2 + 1);
-    for (i, v) in views.iter().enumerate() {
+    let trim = |s: &str| s.chars().take(s.chars().count() - 1).collect::<String>();
+    let wide = rem >= 44;
+    for (k, &(gi, y, nrows)) in plan.iter().enumerate() {
+        let v = &views[gi];
         let g = v.g;
-        if i > 0 {
-            lines[y] = format!("{}┼{}┤", &lines[y].chars().take(lines[y].chars().count() - 1).collect::<String>(), "─".repeat(rem - 1));
-            y += 1;
-        } else {
-            lines[y - 1] = format!("{}╪{}╕", &lines[y - 1].chars().take(lines[y - 1].chars().count() - 1).collect::<String>(), "═".repeat(rem - 1));
+        let prev_mig = k > 0 && plan[k - 1].0 < views.len() && views[plan[k - 1].0].g.mig.is_some();
+        let above = y - 1;
+        let sep_above = k == 0 || !(g.mig.is_some() && prev_mig && plan[k - 1].0 < views.len() && views[plan[k - 1].0].g.idx == g.idx);
+        if sep_above {
+            lines[above] = if k == 0 {
+                format!("{}╪{}╕", trim(&lines[above]), "═".repeat(rem - 1))
+            } else {
+                format!("{}┼{}┤", trim(&lines[above]), "─".repeat(rem - 1))
+            };
         }
         let int = |x: Option<u32>| x.map_or(Pct::Na, |v| Pct::Int(v as i64));
         let mem_human = bytes2human(g.mem_used, 1);
         let clk = |c: Option<u32>| format!("@ {}MHz", c.map_or(NA.into(), |c| c.to_string()));
-        let wide = rem >= 44;
-        // (prefix, value, level, width, extra)
-        let matrix: Vec<Vec<(&str, Pct, usize, usize, String)>> = if wide {
-            vec![
-                vec![
+        type Cell = (&'static str, Pct, usize, usize, String);
+        let single = |prefix: &'static str, val: Pct, lv: usize, extra: String| -> Cell { (prefix, val, lv, rem - 3, extra) };
+        let matrix: Vec<Vec<Cell>> = if g.mig.is_some() {
+            if wide && !prev_mig {
+                lines[above] = put_from_end(&lines[above], rw + 4, "┴");
+            }
+            vec![vec![single("MEM", opt_pct(v.mem_pct), v.lv_mem, mem_human)]]
+        } else if wide {
+            let split = if prev_mig { "┬" } else if k > 0 { "┼" } else { "╤" };
+            lines[above] = put_from_end(&lines[above], rw + 4, split);
+            if compact {
+                vec![vec![
                     ("MEM", opt_pct(v.mem_pct), v.lv_mem, lw, mem_human),
-                    ("MBW", int(g.mem_util), v.lv_bw, rw, clk(g.mem_clk)),
-                ],
+                    ("UTL", int(g.gpu_util), v.lv_gpu, rw, clk(g.sm_clk)),
+                ]]
+            } else {
                 vec![
-                    ("UTL", int(g.gpu_util), v.lv_gpu, lw, clk(g.sm_clk)),
-                    ("PWR", opt_pct(v.pwr_pct), v.lv_pwr, rw, v.power_status.split(" / ").next().unwrap().to_string()),
-                ],
-            ]
+                    vec![("MEM", opt_pct(v.mem_pct), v.lv_mem, lw, mem_human), ("MBW", int(g.mem_util), v.lv_bw, rw, clk(g.mem_clk))],
+                    vec![
+                        ("UTL", int(g.gpu_util), v.lv_gpu, lw, clk(g.sm_clk)),
+                        ("PWR", opt_pct(v.pwr_pct), v.lv_pwr, rw, v.power_status.split(" / ").next().unwrap().to_string()),
+                    ],
+                ]
+            }
+        } else if compact {
+            vec![vec![single("MEM", opt_pct(v.mem_pct), v.lv_mem, mem_human)]]
         } else {
-            vec![
-                vec![("MEM", opt_pct(v.mem_pct), v.lv_mem, rem - 3, mem_human)],
-                vec![("UTL", int(g.gpu_util), v.lv_gpu, rem - 3, clk(g.sm_clk))],
-            ]
+            vec![vec![single("MEM", opt_pct(v.mem_pct), v.lv_mem, mem_human)], vec![single("UTL", int(g.gpu_util), v.lv_gpu, clk(g.sm_clk))]]
         };
-        if wide {
-            lines[y - 1] = put_from_end(&lines[y - 1], rw + 4, if i > 0 { "┼" } else { "╤" });
-        }
-        for (dy, row) in matrix.iter().enumerate() {
+        for (dy, row) in matrix.iter().enumerate().take(nrows) {
             for (prefix, val, lv, w, extra) in row {
                 let extra = if extra.contains(NA) { "" } else { extra.as_str() };
                 let bar = make_bar_chart(prefix, *val, *w, extra, !extra.ends_with("MHz"), " ");
                 lines[y + dy] += &format!(" {} │", paint(&bar, LEVEL[*lv], color));
             }
         }
-        if i == views.len() - 1 {
-            let e = y + matrix.len();
-            lines[e] = format!("{}╧{}╛", &lines[e].chars().take(lines[e].chars().count() - 1).collect::<String>(), "═".repeat(rem - 1));
-            if wide {
-                lines[e] = put_from_end(&lines[e], rw + 4, "╧");
-            }
-        }
-        y += matrix.len();
+    }
+    // closing border: joins the left table to the bar area; the split under the last physical device's two bars
+    let e = lines.len() - 1;
+    lines[e] = format!("{}╧{}╛", trim(&lines[e]), "═".repeat(rem - 1));
+    if wide && plan.last().is_some_and(|&(gi, ..)| views[gi].g.mig.is_none()) {
+        lines[e] = put_from_end(&lines[e], rw + 4, "╧");
     }
 }
 
-fn host_lines(f: &Frame, width: usize, color: bool) -> Vec<String> {
-    let load = format!("Load Average: {} {} {}", " 0.00", " 0.00", " 0.00"); // Windows has no load average (psutil reports zeros)
+// ---------------------------------------------------------------------------------------------------------------------
+// host panel
+
+fn load_str(l: (f64, f64, f64)) -> String {
+    let f = |v: f64| if v < 10000.0 { format!("{v:5.2}").chars().take(5).collect() } else { "9999+".to_string() };
+    format!("Load Average: {} {} {}", f(l.0), f(l.1), f(l.2))
+}
+
+fn host_compact_lines(f: &Frame, width: usize, color: bool) -> Vec<String> {
+    let load = load_str(f.load);
     let wr = len(&load) + 4;
     let wl = width - 2 - wr;
     let cpu = format!(
         "[ {} ]",
-        make_bar_chart("CPU", Pct::Float(r1(f.cpu)), wl - 4, &format!("UPTIME: {}", timedelta2human(f.uptime, true)), false, " ")
+        make_bar_chart("CPU", Pct::Float(r1(f.cpu)), wl - 4, &format!("UPTIME: {}", timedelta2human(f.mem.uptime, true)), false, " ")
     );
     let mem = format!(
         "[ {} ]",
-        make_bar_chart("MEM", Pct::Float(r1(f.mem_pct)), wl - 4, &format!("USED: {}", bytes2human(Some(f.mem_used), GIB)), false, " ")
+        make_bar_chart("MEM", Pct::Float(r1(f.mem.pct)), wl - 4, &format!("USED: {}", bytes2human(Some(f.mem.used), GIB)), false, " ")
     );
-    let swp = format!("[ {} ]", make_bar_chart("SWP", Pct::Float(r1(f.swap_pct)), wr - 4, "", false, ""));
+    let swp = format!("[ {} ]", make_bar_chart("SWP", Pct::Float(r1(f.mem.swap_pct)), wr - 4, "", false, ""));
     vec![
         format!("{}  {}", paint(&cpu, "1;36", color), paint(&format!("( {load} )"), "1", color)),
         format!("{}  {}", paint(&mem, "1;35", color), paint(&swp, "1;34", color)),
     ]
 }
 
-/// Column sort orders, same keys as nvitop: (name, key, reverse by default, header label, header offset).
+/// A row of coloured cells: overlays (labels) replace graph characters.
+struct Row(Vec<(char, &'static str)>);
+
+impl Row {
+    fn new() -> Self {
+        Row(Vec::new())
+    }
+    fn push_str(&mut self, s: &str, code: &'static str) {
+        self.0.extend(s.chars().map(|c| (c, code)));
+    }
+    fn put(&mut self, at: usize, s: &str) {
+        for (i, c) in s.chars().enumerate() {
+            if let Some(cell) = self.0.get_mut(at + i) {
+                *cell = (c, "");
+            }
+        }
+    }
+    fn render(&self, color: bool) -> String {
+        let (mut out, mut cur) = (String::new(), "");
+        for &(c, code) in &self.0 {
+            if color && code != cur {
+                out.push_str(&if code.is_empty() { "\x1b[0m".to_string() } else { format!("\x1b[0;{code}m") });
+                cur = code;
+            }
+            out.push(c);
+        }
+        if color && !cur.is_empty() {
+            out.push_str("\x1b[0m");
+        }
+        out
+    }
+}
+
+/// The 12-row host panel with history graphs, plus the first line, which replaces the device table's closing border.
+fn host_full_lines(f: &Frame, hist: &Hist, o: &Opts, sel: Option<usize>) -> Vec<String> {
+    let width = o.width;
+    let wide = width >= 100;
+    let rem = width.saturating_sub(79);
+    let mut first = "╞═══════════════════════════════╧══════════════════════╧══════════════════════╡".to_string();
+    if wide {
+        first = format!("{}╪{}╡", first.chars().take(78).collect::<String>(), "═".repeat(rem - 1));
+        if rem >= 44 {
+            first = put_from_end(&first, (rem - 6) / 2 + 1 + 4, "╧");
+        }
+    }
+    let mut out = vec![first];
+
+    let cpu = hist.cpu.lines(77, 5);
+    let mem = hist.mem.lines(77, 4);
+    let swp = hist.swap.lines(77, 1);
+    // GPU graphs: the selected process's device when there are several, else the average
+    let multi = f.gpus.len() > 1;
+    let (gmem, gutil, gm_label, gu_label) = match sel.filter(|_| multi) {
+        Some(i) if i < hist.dev.len() => {
+            let g = &f.gpus[i];
+            (&hist.dev[i].0, &hist.dev[i].1, format!("GPU {} MEM", dev_label(g.id())), format!("GPU {} UTL", dev_label(g.id())))
+        }
+        _ => {
+            let p = if multi { "AVG " } else { "" };
+            (&hist.avg_mem, &hist.avg_util, format!("{p}GPU MEM"), format!("{p}GPU UTL"))
+        }
+    };
+    let (gw, gl) = (width.saturating_sub(80).max(1), if wide { Some((gmem.lines(width - 80, 5), gutil.lines(width - 80, 5))) } else { None });
+    let pct = |g: &Graph| g.last().map_or(NA.to_string(), |v| format!("{v:.1}%"));
+    let _ = gw;
+
+    for y in 0..11 {
+        let mut row = Row::new();
+        if y == 5 {
+            let mut cells: Vec<char> = format!("├{}┤", "─".repeat(77)).chars().collect();
+            graph::time_labels(&mut cells, 0, 77);
+            if wide {
+                cells.pop();
+                cells.push('┼');
+                cells.extend(std::iter::repeat_n('─', rem - 1));
+                cells.push('┤');
+                graph::time_labels(&mut cells, 78, rem - 1);
+            }
+            row.push_str(&cells.iter().collect::<String>(), "");
+            out.push(row.render(o.color));
+            continue;
+        }
+        row.push_str("│", "");
+        let (text, code) = match y {
+            0..=4 => (cpu[y].clone(), "36"),
+            6..=9 => (mem[y - 6].clone(), "35"),
+            _ => (swp[0].clone(), "34"),
+        };
+        row.push_str(&text, code);
+        row.push_str("│", "");
+        match y {
+            0 => row.put(1, &format!(" {} ", load_str(f.load))),
+            1 => row.put(1, &format!(" CPU: {} ", pct(&hist.cpu))),
+            9 => row.put(1, &format!(" MEM: {} ({}) ", bytes2human(Some(f.mem.used), GIB), pct(&hist.mem))),
+            10 => row.put(1, &format!(" SWP: {} ({}) ", bytes2human(Some(f.mem.swap_used), GIB), pct(&hist.swap))),
+            _ => {}
+        }
+        if let Some((m, u)) = &gl {
+            let (text, g, c) = match y {
+                0..=4 => (m[y].clone(), gmem, LEVEL[lvl(gmem.last(), mem_th())]),
+                _ => (u[y - 6].clone(), gutil, LEVEL[lvl(gutil.last(), gpu_th())]),
+            };
+            row.push_str(&text, c);
+            row.push_str("│", "");
+            if y == 0 {
+                row.put(79, &format!(" {gm_label}: {} ", pct(g)));
+            } else if y == 10 {
+                row.put(79, &format!(" {gu_label}: {} ", pct(g)));
+            }
+        }
+        out.push(row.render(o.color));
+    }
+    let bottom = if wide { format!("╘{}╧{}╛", "═".repeat(77), "═".repeat(rem - 1)) } else { format!("╘{}╛", "═".repeat(77)) };
+    out.push(bottom);
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// process panel
+
+/// Column sort orders, `o` + key like nvitop: (name, key, reverse by default, header label, header offset).
 pub const ORDERS: [(&str, char, bool, &str, usize); 9] = [
     ("natural", 'n', false, "ID", 3),
     ("pid", 'p', false, "PID", 10),
@@ -219,17 +562,10 @@ pub const ORDERS: [(&str, char, bool, &str, usize); 9] = [
     ("gpu_memory", 'g', true, "GPU-MEM", 25),
     ("sm_utilization", 's', true, "SM", 34),
     ("gpu_memory_utilization", 'b', true, "GMBW", 38),
-    ("cpu_percent", 'c', true, "CPU%", 44),
-    ("memory_percent", 'm', true, "MEM%", 50),
+    ("cpu_percent", 'c', true, "%CPU", 44),
+    ("memory_percent", 'm', true, "%MEM", 50),
     ("time", 't', true, "TIME", 56),
 ];
-
-#[derive(Default)]
-pub struct UiState {
-    pub order: usize,
-    pub reverse: bool,
-    pub sel: Option<(u32, u32)>, // (device, pid) of the selected process
-}
 
 pub fn sorted<'a>(f: &'a Frame, st: &UiState) -> Vec<&'a Proc> {
     let tail = |a: &Proc, b: &Proc| a.pid.cmp(&b.pid).then(a.dev.cmp(&b.dev));
@@ -251,11 +587,24 @@ pub fn sorted<'a>(f: &'a Frame, st: &UiState) -> Vec<&'a Proc> {
     v
 }
 
-fn process_lines(f: &Frame, ctx: &Ctx, w: usize, color: bool, st: &UiState) -> (Vec<String>, Option<usize>) {
+/// What a click at a given line of the rendered frame hits.
+#[derive(Default)]
+pub struct Hits {
+    pub rows: Vec<(usize, Sel)>,
+    pub header: Option<usize>, // line of the column header
+}
+
+fn process_lines(f: &Frame, ctx: &Ctx, o: &Opts, st: &UiState, compact: bool, hits: &mut Hits, base: usize) -> (Vec<String>, Option<usize>) {
+    let w = if f.gpus.is_empty() || o.width < 100 { 79 } else { o.width };
+    let color = o.color;
     let procs = sorted(f, st);
     let time_len = procs.iter().map(|p| len(&tstr(p.secs))).max().unwrap_or(4).max(4);
     let time_hdr = format!("{}TIME", " ".repeat(time_len - 4));
     let hosth = ["%CPU", "%MEM", &time_hdr, "COMMAND"].join("  ");
+    let hw_ = w - 45;
+    let longest = procs.iter().map(|p| 5 + 1 + 5 + 2 + time_len + 2 + len(&p.command)).max().unwrap_or(0);
+    let skip = (st.host_offset.max(0) as usize).min(longest.saturating_sub(hw_));
+    let sliced_hosth: String = hosth.chars().skip(skip).collect();
     let mut lines = vec![String::new(), format!("╒{}╕", "═".repeat(w - 2))];
     let title: Vec<char> = format!("│ {} │", ljust("Processes:", w - 4)).chars().collect();
     let uc = format!("{}@{}", ctx.user, ctx.hostname);
@@ -269,20 +618,32 @@ fn process_lines(f: &Frame, ctx: &Ctx, w: usize, color: bool, st: &UiState) -> (
         title[title.len() - 2..].iter().collect::<String>()
     ));
     // Header with the sort indicator drawn over the active column, like nvitop.
-    let hdr: Vec<char> = format!("│ GPU     PID      USER  GPU-MEM SM% GMBW%  {} │", ljust(&hosth, w - 46)).chars().collect();
+    let mut hdr: Vec<char> = format!("│ GPU     PID      USER  GPU-MEM %SM %GMBW  {} │", ljust(&sliced_hosth, w - 46)).chars().collect();
     let (_, _, rev_default, label, mut off) = ORDERS[st.order];
-    if st.order == 8 {
-        off += len(&time_hdr) - 4;
+    let arrow = if rev_default ^ st.reverse { '▼' } else { '▲' };
+    let mut marked = String::new();
+    if st.order >= 6 {
+        // host columns scroll with the list; the indicator is only drawn while its column is on screen
+        if st.order == 8 {
+            off += len(&time_hdr) - 4;
+        }
+        let o2 = off as isize - skip as isize;
+        if o2 > 44 || skip == 0 {
+            marked = format!("{label}{arrow}");
+            off = o2 as usize;
+        }
+    } else if st.order != 0 || st.reverse {
+        marked = format!("{label}{arrow}");
     }
-    let mark = format!("{label}{}", if rev_default ^ st.reverse { '▼' } else { '▲' });
-    let at = off - 1;
-    let end = (at + len(&mark)).min(hdr.len());
-    lines.push(format!(
-        "{}{}{}",
-        hdr[..at].iter().collect::<String>(),
-        paint(&mark.chars().take(end - at).collect::<String>(), "1;4", color),
-        hdr[end..].iter().collect::<String>()
-    ));
+    if !marked.is_empty() && off >= 1 {
+        let (at, m): (usize, Vec<char>) = (off - 1, marked.chars().collect());
+        let end = (at + m.len()).min(hdr.len() - 1);
+        hdr.splice(at..end, m.into_iter().take(end - at));
+        marked = hdr[at..end].iter().collect();
+    }
+    let hdr_s: String = hdr.iter().collect();
+    hits.header = Some(base + lines.len());
+    lines.push(if color && !marked.is_empty() { hdr_s.replacen(&marked, &paint(&marked, "1;4", true), 1) } else { hdr_s });
     lines.push(format!("╞{}╡", "═".repeat(w - 2)));
     if procs.is_empty() {
         lines.push(format!("│ {} │", ljust(" No running processes found ", w - 4)));
@@ -291,14 +652,17 @@ fn process_lines(f: &Frame, ctx: &Ctx, w: usize, color: bool, st: &UiState) -> (
     }
     let (mut prev, hw, mut sel_line) = (None, w - 45, None);
     for p in procs {
-        if prev.is_some_and(|d| d != p.dev) {
+        if !compact && prev.is_some_and(|d: DevId| d.0 != p.dev.0) {
             lines.push(format!("├{}┤", "─".repeat(w - 2)));
         }
         prev = Some(p.dev);
-        let selected = st.sel == Some((p.dev, p.pid));
+        let key = (p.dev, p.pid);
+        let selected = st.sel == Some(key);
+        let tagged = st.tagged.contains(&key);
         let c = color && !selected; // the highlight is one reverse-video span, so no nested colours inside it
         let cpu = if p.cpu < 1000.0 { format!("{:.1}", p.cpu) } else if p.cpu < 10000.0 { format!("{}", p.cpu as u64) } else { "9999+".into() };
         let host_info = format!("{:>5} {:>5}  {}  {}", cpu, format!("{:.1}", p.mem_pct), rjust(&tstr(p.secs), time_len), p.command);
+        let host_info: String = host_info.chars().skip(skip).collect();
         let host_info = ljust(&cut_string(&host_info, hw, "..", false), hw).chars().take(hw).collect::<String>();
         let mem_human = p.mem.map_or(String::new(), |m| bytes2human(Some(m), 1));
         let mem_human = if mem_human.is_empty() { if cfg!(windows) { "WDDM:N/A".into() } else { NA.to_string() } } else { mem_human };
@@ -315,14 +679,16 @@ fn process_lines(f: &Frame, ctx: &Ctx, w: usize, color: bool, st: &UiState) -> (
         if c && (p.noperm || p.gone) && info.contains(&p.command) {
             info = info.replace(&p.command, &paint(&p.command, if p.gone { "31" } else { "33" }, true));
         }
-        let code = f.gpus.iter().find(|g| g.idx == p.dev).map_or("33", |g| {
-            let v = view(g);
-            LEVEL[v.lv_mem.max(v.lv_gpu)]
-        });
-        let row = format!("│{} {} │", paint(&format!("{:>4}", p.dev), code, c), info);
+        let code = f.gpus.iter().find(|g| g.id() == p.dev).map_or("33", dev_color);
+        let label = rjust(&dev_label(p.dev), 4);
+        let label: String = label.chars().skip(len(&label).saturating_sub(4)).collect();
+        let row = format!("│{} {} │", paint(&label, code, c), info);
+        hits.rows.push((base + lines.len(), key));
         if selected {
             sel_line = Some(lines.len());
-            lines.push(if color { format!("\x1b[7m{row}\x1b[0m") } else { row });
+            lines.push(if color { format!("\x1b[1;7;{}m{row}\x1b[0m", if tagged { "33" } else { "36" }) } else { row });
+        } else if tagged && color {
+            lines.push(format!("\x1b[1m{row}\x1b[0m"));
         } else {
             lines.push(row);
         }
@@ -331,161 +697,36 @@ fn process_lines(f: &Frame, ctx: &Ctx, w: usize, color: bool, st: &UiState) -> (
     (lines, sel_line)
 }
 
-/// Returns the frame as lines plus the line index of the selected process (if any).
-pub fn render(f: &Frame, ctx: &Ctx, width: usize, color: bool, st: &UiState) -> (Vec<String>, Option<usize>) {
-    let mut l = device_lines(f, ctx, width, color);
-    let w = if f.gpus.is_empty() || width < 100 { 79 } else { width };
-    l.extend(host_lines(f, w, color));
+pub struct Rendered {
+    pub lines: Vec<String>,
+    pub sel_line: Option<usize>,
+    pub hits: Hits,
+}
+
+/// One whole frame: device panel, host panel, process panel.
+pub fn render(f: &Frame, ctx: &Ctx, o: &Opts, st: &UiState, hist: Option<&Hist>) -> Rendered {
+    let (dev_compact, host_compact, proc_compact) = layout(f, st, o);
+    let sel_gpu = st.sel.and_then(|(d, _)| f.gpus.iter().position(|g| g.id() == d));
+    let sel_dev = st.sel.filter(|_| f.gpus.len() > 1).map(|(d, _)| d.0);
+    let mut l = device_lines(f, ctx, o, dev_compact, sel_dev);
+    let w = if f.gpus.is_empty() || o.width < 100 { 79 } else { o.width };
+    let mut o2 = *o;
+    o2.width = w;
+    match hist.filter(|_| !host_compact && !f.gpus.is_empty()) {
+        Some(h) => {
+            l.pop(); // the device table's closing border is the host panel's first line
+            l.extend(host_full_lines(f, h, &o2, sel_gpu));
+        }
+        None => l.extend(host_compact_lines(f, w, o.color)),
+    }
     let base = l.len();
-    let (p, sel) = process_lines(f, ctx, w, color, st);
+    let mut hits = Hits::default();
+    let (p, sel) = process_lines(f, ctx, &o2, st, proc_compact || st.order != 0, &mut hits, base);
     l.extend(p);
-    (l, sel.map(|s| s + base))
+    Rendered { lines: l, sel_line: sel.map(|s| s + base), hits }
 }
 
-struct Restore;
-impl Drop for Restore {
-    fn drop(&mut self) {
-        term::restore();
-    }
-}
-
-/// Draw `f` into the terminal, rewriting only rows that changed (one write per frame). `top` keeps the selected row on screen.
-fn draw(f: &Frame, ctx: &Ctx, st: &UiState, status: &str, ascii_only: bool, shown: &mut Vec<String>, size: &mut (u16, u16), top: &mut usize) {
-    let (cols, rows) = term::size().unwrap_or((79, 24));
-    let (mut lines, sel) = render(f, ctx, (cols as usize).max(79), true, st);
-    if !status.is_empty() {
-        lines.push(status.to_string());
-    }
-    let rows = rows as usize;
-    match sel {
-        Some(s) if s < *top => *top = s,
-        Some(s) if s >= *top + rows => *top = s + 1 - rows,
-        None => *top = 0,
-        _ => {}
-    }
-    *top = (*top).min(lines.len().saturating_sub(rows));
-    let view: Vec<String> = lines.into_iter().skip(*top).take(rows).map(|l| if ascii_only { ascii(&l) } else { l }).collect();
-    let mut buf = String::new();
-    if (cols, rows as u16) != *size {
-        *size = (cols, rows as u16);
-        shown.clear();
-        buf.push_str("\x1b[2J");
-    }
-    for (y, l) in view.iter().enumerate() {
-        if shown.get(y) != Some(l) {
-            let _ = write!(buf, "\x1b[{};1H{l}\x1b[0m\x1b[K", y + 1);
-        }
-    }
-    if view.len() < shown.len() {
-        let _ = write!(buf, "\x1b[{};1H\x1b[J", view.len() + 1);
-    }
-    *shown = view;
-    term::write(&buf);
-}
-
-enum Act {
-    Quit,
-    Redraw,
-    Nothing,
-}
-
-/// nvitop's process-panel keys: arrows/Home/End select, Esc clears, `n p u g s b c m t` sort, `,` `.` cycle, `/` reverses,
-/// `T` terminate and `K` kill (asks `y` to confirm).
-fn on_key(k: Key, f: &Frame, st: &mut UiState, pending: &mut Option<(u32, bool)>, status: &mut String, page: usize) -> Act {
-    if k == Key::CtrlC {
-        return Act::Quit;
-    }
-    if let Some((pid, force)) = pending.take() {
-        *status = if k == Key::Char('y') {
-            match host::terminate(pid, force) {
-                Ok(()) => format!(" Sent {} to process {pid}.", if force { "SIGKILL" } else { "SIGTERM" }),
-                Err(e) => format!(" Failed to {} process {pid}: {e}", if force { "kill" } else { "terminate" }),
-            }
-        } else {
-            String::new()
-        };
-        return Act::Redraw;
-    }
-    status.clear();
-    let order = sorted(f, st);
-    let pos = st.sel.and_then(|s| order.iter().position(|p| (p.dev, p.pid) == s));
-    let mut go = |i: usize| st.sel = order.get(i.min(order.len().saturating_sub(1))).map(|p| (p.dev, p.pid));
-    match k {
-        Key::Char('q' | 'Q') => return Act::Quit,
-        Key::Esc => st.sel = None,
-        Key::Down => go(pos.map_or(0, |p| p + 1)),
-        Key::Up => go(pos.map_or(usize::MAX, |p| p.saturating_sub(1))),
-        Key::PageDown => go(pos.map_or(0, |p| p + page)),
-        Key::PageUp => go(pos.map_or(0, |p| p.saturating_sub(page))),
-        Key::Home => go(0),
-        Key::End => go(usize::MAX),
-        Key::Char('/') => st.reverse = !st.reverse,
-        Key::Char(c @ (',' | '.')) => {
-            st.order = if c == '.' { (st.order + 1) % ORDERS.len() } else { (st.order + ORDERS.len() - 1) % ORDERS.len() };
-            st.reverse = false;
-        }
-        Key::Char(c @ ('T' | 'K')) => match pos.map(|p| order[p]) {
-            Some(p) => {
-                *pending = Some((p.pid, c == 'K'));
-                *status = format!(" {} process {} ({})? [y/N]", if c == 'K' { "Kill" } else { "Terminate" }, p.pid, cut_string(&p.command, 40, "..", false));
-            }
-            None => *status = " Select a process first (Up/Down).".into(),
-        },
-        Key::Char(c) => match ORDERS.iter().position(|o| o.1 == c) {
-            Some(i) => {
-                st.order = i;
-                st.reverse = false;
-            }
-            None => return Act::Nothing,
-        },
-        _ => return Act::Nothing,
-    }
-    Act::Redraw
-}
-
-pub fn monitor(nv: &Nvml, devs: &[(u32, Dev)], ctx: &Ctx, hs: &mut host::Host, interval: f64, ascii_only: bool, mut prev_cpu: (u64, u64)) {
-    if !term::enter() {
-        eprintln!("nvitop-rs: cannot take over the terminal");
-        return;
-    }
-    let _restore = Restore;
-    // The release profile aborts on panic (no unwinding), so put the terminal back before the message prints.
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        term::restore();
-        default_hook(info);
-    }));
-    let period = Duration::from_secs_f64(interval);
-    let (mut prev_gpus, mut last_slow): (Vec<Gpu>, Option<Instant>) = (Vec::new(), None);
-    let (mut shown, mut size, mut top) = (Vec::<String>::new(), (0u16, 0u16), 0usize);
-    let (mut st, mut pending, mut status) = (UiState::default(), None, String::new());
-    loop {
-        let started = Instant::now();
-        let now_cpu = host::cpu_sample();
-        let cpu = host::cpu_percent(prev_cpu, now_cpu);
-        prev_cpu = now_cpu;
-        // Slow-changing NVML fields (fan, temperature, ...) are re-read every 5 s, like nvitop's cache.
-        let slow = last_slow.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-        if slow {
-            last_slow = Some(Instant::now());
-        }
-        let frame = collect(nv, devs, hs, cpu, &prev_gpus, slow);
-        prev_gpus = frame.gpus.clone();
-        if st.sel.is_some_and(|s| !frame.procs.iter().any(|p| (p.dev, p.pid) == s)) {
-            st.sel = None; // the selected process is gone
-        }
-        draw(&frame, ctx, &st, &status, ascii_only, &mut shown, &mut size, &mut top);
-        // Sleep until the next tick, but react to keys immediately.
-        while let Some(left) = period.checked_sub(started.elapsed()) {
-            match term::poll(left) {
-                None => break,
-                Some(Event::Key(k)) => match on_key(k, &frame, &mut st, &mut pending, &mut status, (size.1 as usize).saturating_sub(8).max(1)) {
-                    Act::Quit => return,
-                    Act::Redraw => draw(&frame, ctx, &st, &status, ascii_only, &mut shown, &mut size, &mut top),
-                    Act::Nothing => {}
-                },
-                Some(Event::Resize) => draw(&frame, ctx, &st, &status, ascii_only, &mut shown, &mut size, &mut top),
-            }
-        }
-    }
+/// One-shot frame as plain lines (what `-1` prints).
+pub fn render_once(f: &Frame, ctx: &Ctx, width: usize, color: bool) -> Vec<String> {
+    render(f, ctx, &Opts::once(width, color), &UiState::default(), None).lines
 }
