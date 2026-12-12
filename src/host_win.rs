@@ -251,6 +251,13 @@ unsafe extern "system" fn add_pagefile(ctx: *mut c_void, info: *const PageFileIn
     1
 }
 
+/// Physical memory `(total, available)` in bytes.
+pub fn mem_total_available() -> (u64, u64) {
+    let mut m = MemStatus { len: size_of::<MemStatus>() as u32, load: 0, tot_phys: 0, avail_phys: 0, tot_page: 0, avail_page: 0, tot_virt: 0, avail_virt: 0, ext: 0 };
+    unsafe { GlobalMemoryStatusEx(&mut m) };
+    (m.tot_phys, m.avail_phys)
+}
+
 pub struct Host {
     live: HashMap<u32, Live>,
     users: HashMap<Vec<u8>, String>,

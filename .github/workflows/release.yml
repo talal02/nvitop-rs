@@ -1,0 +1,43 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # the oldest hosted Ubuntu, so the binary runs on older glibc too
+          - os: ubuntu-22.04
+            asset: nvitop-rs-linux-x86_64
+          - os: ubuntu-22.04-arm
+            asset: nvitop-rs-linux-arm64
+          - os: windows-latest
+            asset: nvitop-rs-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    env:
+      # no Visual C++ runtime needed on the user's machine
+      RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - run: cargo test --release
+      - run: cp target/release/nvitop-rs${{ startsWith(matrix.os, 'windows') && '.exe' || '' }} ${{ matrix.asset }}
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" nvitop-rs-* --repo "$GITHUB_REPOSITORY" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -112,7 +112,7 @@ pub fn build(frame: &Frame, st: &Static) -> String {
         r.gauge("host_disk_usage_total_MiB", "Host disk usage total (MiB).", &l, d.total as f64 / MIB);
         r.gauge("host_disk_usage_used_MiB", "Host disk usage used (MiB).", &l, d.used as f64 / MIB);
         r.gauge("host_disk_usage_free_MiB", "Host disk usage free (MiB).", &l, d.free as f64 / MIB);
-        r.gauge("host_disk_usage_percent_Percentage", "Host disk usage percent (%).", &l, if d.total > 0 { 100.0 * d.used as f64 / d.total as f64 } else { 0.0 });
+        r.gauge("host_disk_usage_percent_Percentage", "Host disk usage percent (%).", &l, if d.used + d.free > 0 { 100.0 * d.used as f64 / (d.used + d.free) as f64 } else { 0.0 });
     }
     // like the Python exporter, MIG-enabled devices appear both themselves and through their MIG instances
     let leaf: Vec<_> = frame.gpus.iter().collect();
@@ -146,6 +146,21 @@ pub fn build(frame: &Frame, st: &Static) -> String {
             ("gpu_pcie_rx_throughput_MiBps", "GPU PCIe receive throughput (MiB/s).", g.pcie_rx.map_or(f64::NAN, |v| v as f64 / 1024.0)),
         ] {
             r.gauge(name, help, &l, v);
+        }
+        // NVLink, KiB/s -> MiB/s: total and mean over the links that report, then each link
+        let tx: Vec<f64> = g.nvlink.iter().filter_map(|l| l.0).map(|v| v / 1024.0).collect();
+        let rx: Vec<f64> = g.nvlink.iter().filter_map(|l| l.1).map(|v| v / 1024.0).collect();
+        let total = |v: &[f64]| if v.is_empty() { f64::NAN } else { v.iter().sum() };
+        let mean = |v: &[f64]| total(v) / v.len().max(1) as f64;
+        r.gauge("gpu_nvlink_total_tx_throughput_MiBps", "GPU total NVLink transmit throughput (MiB/s).", &l, total(&tx));
+        r.gauge("gpu_nvlink_total_rx_throughput_MiBps", "GPU total NVLink receive throughput (MiB/s).", &l, total(&rx));
+        r.gauge("gpu_nvlink_mean_tx_throughput_MiBps", "GPU mean NVLink transmit throughput (MiB/s).", &l, mean(&tx));
+        r.gauge("gpu_nvlink_mean_rx_throughput_MiBps", "GPU mean NVLink receive throughput (MiB/s).", &l, mean(&rx));
+        for (k, link) in g.nvlink.iter().enumerate() {
+            let mut l = l.to_vec();
+            l.push(("link", k.to_string()));
+            r.gauge("gpu_nvlink_tx_throughput_MiBps", "GPU NVLink transmit throughput (MiB/s).", &l, link.0.map_or(f64::NAN, |v| v / 1024.0));
+            r.gauge("gpu_nvlink_rx_throughput_MiBps", "GPU NVLink receive throughput (MiB/s).", &l, link.1.map_or(f64::NAN, |v| v / 1024.0));
         }
     }
     for p in &frame.procs {

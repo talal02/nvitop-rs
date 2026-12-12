@@ -1,5 +1,5 @@
 //! Minimal terminal layer: raw mode, alternate screen, size and key events.
-//! Windows uses the console API directly; other platforms wrap crossterm. Drawing itself is plain ANSI escapes.
+//! Windows uses the console API directly, Linux termios and escape sequences. Drawing itself is plain ANSI escapes.
 use std::io::Write;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -44,6 +44,19 @@ pub enum Event {
     Key(Key),
     Mouse(Mouse),
     Resize,
+}
+
+/// Alt+h/j/k/l move like the arrows, Alt+J/K like PageDown/PageUp.
+pub(crate) fn alt_key(c: char) -> Option<Key> {
+    match c {
+        'h' => Some(Key::Left),
+        'j' => Some(Key::Down),
+        'k' => Some(Key::Up),
+        'l' => Some(Key::Right),
+        'J' => Some(Key::PageDown),
+        'K' => Some(Key::PageUp),
+        _ => None,
+    }
 }
 
 /// Write one pre-built frame (cursor-addressed, so it contains no newlines) in a single call.
@@ -179,7 +192,14 @@ mod imp {
                     // KEY_EVENT, key down: virtual key at offset 6, UTF-16 char at offset 10
                     let vk = u16::from_ne_bytes([rec.data[6], rec.data[7]]);
                     let ch = u16::from_ne_bytes([rec.data[10], rec.data[11]]);
-                    let shift = u32::from_ne_bytes(rec.data[12..16].try_into().unwrap()) & 0x10 != 0;
+                    let mods = u32::from_ne_bytes(rec.data[12..16].try_into().unwrap());
+                    let shift = mods & 0x10 != 0;
+                    // Alt without Ctrl (Ctrl+Alt is AltGr on many layouts)
+                    if mods & 0x03 != 0 && mods & 0x0C == 0 {
+                        if let Some(k) = char::from_u32(ch as u32).and_then(super::alt_key) {
+                            return Some(Event::Key(k));
+                        }
+                    }
                     let key = match (vk, ch) {
                         (0x09, _) => if shift { Key::BackTab } else { Key::Tab },
                         (0x0D, _) => Key::Enter,
@@ -210,72 +230,117 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use super::{Event, Key, Mouse, MouseKind};
-    use crossterm::{cursor, event as ev, execute, terminal};
-    use std::time::Duration;
+    use super::Event;
+    use crate::input;
+    use std::collections::VecDeque;
+    use std::ffi::{c_int, c_ulong, c_void};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    #[repr(C, align(8))]
+    #[derive(Clone, Copy)]
+    struct Termios([u8; 128]); // larger than any libc's `struct termios`
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+    unsafe extern "C" {
+        fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int;
+        fn tcsetattr(fd: c_int, actions: c_int, t: *const Termios) -> c_int;
+        fn cfmakeraw(t: *mut Termios);
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        fn poll(fds: *mut PollFd, n: c_ulong, timeout_ms: c_int) -> c_int;
+        fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
+        fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+    }
+    #[cfg(target_os = "linux")]
+    const TIOCGWINSZ: c_ulong = 0x5413;
+    #[cfg(not(target_os = "linux"))]
+    const TIOCGWINSZ: c_ulong = 0x4008_7468; // BSD family
+    const SIGWINCH: c_int = 28;
+
+    static SAVED: Mutex<Option<Termios>> = Mutex::new(None);
+    static RESIZED: AtomicBool = AtomicBool::new(false);
+    static QUEUE: Mutex<(VecDeque<Event>, Vec<u8>)> = Mutex::new((VecDeque::new(), Vec::new()));
+
+    extern "C" fn on_resize(_: c_int) {
+        RESIZED.store(true, Relaxed);
+    }
 
     pub fn init_output() {}
 
     pub fn size() -> Option<(u16, u16)> {
-        terminal::size().ok()
+        let mut w = [0u16; 4]; // rows, columns, x pixels, y pixels
+        // stdout first, then stdin: either may be the terminal
+        let ok = unsafe { ioctl(1, TIOCGWINSZ, &mut w) == 0 || ioctl(0, TIOCGWINSZ, &mut w) == 0 };
+        (ok && w[0] > 0 && w[1] > 0).then_some((w[1], w[0]))
     }
 
     pub fn enter() -> bool {
-        terminal::enable_raw_mode().is_ok() && execute!(std::io::stdout(), terminal::EnterAlternateScreen, cursor::Hide, ev::EnableMouseCapture).is_ok()
+        let mut t = Termios([0; 128]);
+        unsafe {
+            if tcgetattr(0, &mut t) != 0 {
+                return false;
+            }
+            *SAVED.lock().unwrap() = Some(t);
+            cfmakeraw(&mut t);
+            if tcsetattr(0, 0, &t) != 0 {
+                return false;
+            }
+            signal(SIGWINCH, on_resize);
+        }
+        super::write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h"); // alternate screen, hide cursor, report mouse (SGR)
+        true
     }
 
     pub fn restore() {
-        let _ = execute!(std::io::stdout(), ev::DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
-        let _ = terminal::disable_raw_mode();
+        let Some(t) = SAVED.lock().unwrap().take() else { return };
+        super::write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
+        unsafe { tcsetattr(0, 0, &t) };
     }
 
-    pub fn poll(timeout: Duration) -> Option<Event> {
-        let end = std::time::Instant::now() + timeout;
+    /// Wait up to `timeout` for a key press, a mouse click / wheel turn or a window resize; `None` on timeout.
+    pub fn poll_event(timeout: Duration) -> Option<Event> {
+        let end = Instant::now() + timeout;
+        let mut q = QUEUE.lock().unwrap();
         loop {
-            let left = end.saturating_duration_since(std::time::Instant::now());
-            if !ev::poll(left).unwrap_or(false) {
-                return None;
+            if let Some(e) = q.0.pop_front() {
+                return Some(e);
             }
-            match ev::read() {
-                Ok(ev::Event::Resize(..)) => return Some(Event::Resize),
-                Ok(ev::Event::Mouse(m)) => {
-                    let kind = match m.kind {
-                        ev::MouseEventKind::Down(ev::MouseButton::Left) => MouseKind::Click,
-                        ev::MouseEventKind::ScrollUp => MouseKind::ScrollUp,
-                        ev::MouseEventKind::ScrollDown => MouseKind::ScrollDown,
-                        ev::MouseEventKind::ScrollLeft => MouseKind::ScrollLeft,
-                        ev::MouseEventKind::ScrollRight => MouseKind::ScrollRight,
-                        _ => continue,
-                    };
-                    let (ctrl, shift) = (m.modifiers.contains(ev::KeyModifiers::CONTROL), m.modifiers.contains(ev::KeyModifiers::SHIFT));
-                    return Some(Event::Mouse(Mouse { x: m.column, y: m.row, kind, ctrl, shift }));
+            if RESIZED.swap(false, Relaxed) {
+                return Some(Event::Resize);
+            }
+            // an unfinished escape sequence gets 20 ms to arrive, then counts as typed
+            let waiting = !q.1.is_empty();
+            let left = end.saturating_duration_since(Instant::now());
+            let ms = if waiting { 20 } else { left.as_micros().div_ceil(1000).min(i32::MAX as u128) as c_int };
+            let mut fd = PollFd { fd: 0, events: 1, revents: 0 };
+            let n = unsafe { poll(&mut fd, 1, ms) };
+            if n > 0 {
+                let mut chunk = [0u8; 256];
+                let got = unsafe { read(0, chunk.as_mut_ptr().cast(), chunk.len()) };
+                if got <= 0 {
+                    return None; // the terminal went away
                 }
-                Ok(ev::Event::Key(k)) if k.kind == ev::KeyEventKind::Press => {
-                    use ev::KeyCode as C;
-                    let key = match k.code {
-                        C::Char(c) if k.modifiers.contains(ev::KeyModifiers::CONTROL) => Key::Ctrl(c.to_ascii_lowercase()),
-                        C::Char(c) => Key::Char(c),
-                        C::Left => Key::Left,
-                        C::Right => Key::Right,
-                        C::Tab => Key::Tab,
-                        C::BackTab => Key::BackTab,
-                        C::Enter => Key::Enter,
-                        C::F(5) => Key::F5,
-                        C::Up => Key::Up,
-                        C::Down => Key::Down,
-                        C::PageUp => Key::PageUp,
-                        C::PageDown => Key::PageDown,
-                        C::Home => Key::Home,
-                        C::End => Key::End,
-                        C::Esc => Key::Esc,
-                        _ => continue,
-                    };
-                    return Some(Event::Key(key));
-                }
-                _ => {}
+                q.1.extend_from_slice(&chunk[..got as usize]);
+            }
+            if !q.1.is_empty() {
+                let (events, used) = input::parse(&q.1, n == 0);
+                q.1.drain(..used);
+                q.0.extend(events);
+            }
+            if n == 0 && q.0.is_empty() && !waiting {
+                return None;
             }
         }
     }
+    pub use poll_event as poll_input;
 }
 
+#[cfg(windows)]
 pub use imp::{enter, init_output, poll, restore, size};
+#[cfg(not(windows))]
+pub use imp::{enter, init_output, poll_input as poll, restore, size};

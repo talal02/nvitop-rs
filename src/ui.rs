@@ -31,6 +31,73 @@ fn lvl(v: Option<f64>, th: (f64, f64)) -> usize {
     }
 }
 
+/// `--colorful` (spectrum bars and graphs) and `--light` (readable highlights); only the live monitor sets it.
+static THEME: OnceLock<(bool, bool)> = OnceLock::new();
+
+pub fn set_theme(colorful: bool, light: bool) {
+    let _ = THEME.set((colorful, light));
+}
+pub fn colorful() -> bool {
+    THEME.get().is_some_and(|t| t.0)
+}
+/// Extra SGR parameter for reverse-video highlights: black text on light terminals.
+pub fn highlight_bg() -> &'static str {
+    if THEME.get().is_some_and(|t| t.1) { ";40" } else { "" }
+}
+
+/// nvitop's colour map (0.0 green ... 1.0 magenta) as an SGR foreground: 24-bit where available, else 256-colour.
+pub fn spectrum(x: f64) -> String {
+    let h = (((0.5 * (1.0 - x) - 0.15) * 160.0).round() / 160.0).rem_euclid(1.0);
+    let (s, v) = (0.7, 0.8);
+    let (i, f) = ((h * 6.0).floor(), (h * 6.0).fract());
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+    let (r, g, b) = match i as u32 % 6 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    static TRUE_COLOR: OnceLock<bool> = OnceLock::new();
+    if *TRUE_COLOR.get_or_init(|| cfg!(windows) || std::env::var("COLORTERM").is_ok_and(|c| c.contains("truecolor") || c.contains("24bit"))) {
+        format!("38;2;{};{};{}", (r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
+    } else {
+        let c = |x: f64| (x * 5.0).round() as u8;
+        format!("38;5;{}", 16 + 36 * c(r) + 6 * c(g) + c(b))
+    }
+}
+
+/// The five graph-row colours of the host panel.
+fn spectrum_row(i: usize) -> &'static str {
+    static ROWS: OnceLock<[String; 5]> = OnceLock::new();
+    &ROWS.get_or_init(|| std::array::from_fn(|i| spectrum(i as f64 / 4.0)))[i.min(4)]
+}
+
+/// A bar chart coloured cell by cell along the spectrum (label and value take the colour of the bar's end).
+fn spectrum_bar(bar: &str, width: usize) -> String {
+    let mut words = bar.split_whitespace();
+    let (prefix, blocks) = (words.next().map_or(0, |w| w.chars().count()), words.next().map_or(0, |w| w.chars().count()));
+    let full = width.saturating_sub(prefix + 5).max(1) as f64;
+    let base = spectrum(blocks as f64 / full);
+    let (mut out, mut cur) = (String::new(), String::new());
+    for (i, c) in bar.chars().enumerate() {
+        let code = if i > prefix && i <= prefix + blocks { spectrum((i - prefix - 1) as f64 / full) } else { base.clone() };
+        if code != cur {
+            out += &format!("\x1b[{code}m");
+            cur = code;
+        }
+        out.push(c);
+    }
+    out + "\x1b[0m"
+}
+
+/// Colour codes of a device: [load intensity, memory level, utilisation level].
+pub fn dev_codes(g: &Gpu) -> [&'static str; 3] {
+    let v = view(g);
+    [dev_color(g), LEVEL[v.lv_mem], LEVEL[v.lv_gpu]]
+}
+
 pub fn paint(s: &str, code: &str, on: bool) -> String {
     if on && !s.is_empty() { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
 }
@@ -78,13 +145,14 @@ pub struct Opts {
     pub width: usize,
     pub color: bool,
     pub monitor: bool, // live view: help hint, history graphs, mode switching
+    pub hint: bool,    // a selection exists: show how to signal it
     pub rows: usize,   // terminal height (monitor only), decides compact layout in auto mode
     pub ascii: bool,
 }
 
 impl Opts {
     pub fn once(width: usize, color: bool) -> Self {
-        Opts { width, color, monitor: false, rows: usize::MAX, ascii: false }
+        Opts { width, color, monitor: false, hint: false, rows: usize::MAX, ascii: false }
     }
 }
 
@@ -395,7 +463,8 @@ fn add_bars(lines: &mut [String], views: &[View], plan: &[(usize, usize, usize)]
             for (prefix, val, lv, w, extra) in row {
                 let extra = if extra.contains(NA) { "" } else { extra.as_str() };
                 let bar = make_bar_chart(prefix, *val, *w, extra, !extra.ends_with("MHz"), " ");
-                lines[y + dy] += &format!(" {} │", paint(&bar, LEVEL[*lv], color));
+                let bar = if color && colorful() { spectrum_bar(&bar, *w) } else { paint(&bar, LEVEL[*lv], color) };
+                lines[y + dy] += &format!(" {bar} │");
             }
         }
     }
@@ -533,8 +602,8 @@ fn host_full_lines(f: &Frame, hist: &Hist, o: &Opts, sel: Option<usize>) -> Vec<
         }
         if let Some((m, u)) = &gl {
             let (text, g, c) = match y {
-                0..=4 => (m[y].clone(), gmem, LEVEL[lvl(gmem.last(), mem_th())]),
-                _ => (u[y - 6].clone(), gutil, LEVEL[lvl(gutil.last(), gpu_th())]),
+                0..=4 => (m[y].clone(), gmem, if colorful() { spectrum_row(4 - y) } else { LEVEL[lvl(gmem.last(), mem_th())] }),
+                _ => (u[y - 6].clone(), gutil, if colorful() { spectrum_row(y - 6) } else { LEVEL[lvl(gutil.last(), gpu_th())] }),
             };
             row.push_str(&text, c);
             row.push_str("│", "");
@@ -606,6 +675,12 @@ fn process_lines(f: &Frame, ctx: &Ctx, o: &Opts, st: &UiState, compact: bool, hi
     let skip = (st.host_offset.max(0) as usize).min(longest.saturating_sub(hw_));
     let sliced_hosth: String = hosth.chars().skip(skip).collect();
     let mut lines = vec![String::new(), format!("╒{}╕", "═".repeat(w - 2))];
+    if o.hint {
+        let key = |s: &str| paint(s, "1;3;35", color);
+        let name = |s: &str| paint(s, "1;31", color);
+        let hint = format!("(Press {}({})/{}({})/{}({}) to send signals)", key("^C"), name("INT"), key("T"), name("TERM"), key("K"), name("KILL"));
+        lines[0] = format!("{}{hint}", " ".repeat(w.saturating_sub(47)));
+    }
     let title: Vec<char> = format!("│ {} │", ljust("Processes:", w - 4)).chars().collect();
     let uc = format!("{}@{}", ctx.user, ctx.hostname);
     let keep = title.len().saturating_sub(2 + len(&uc));
@@ -686,7 +761,7 @@ fn process_lines(f: &Frame, ctx: &Ctx, o: &Opts, st: &UiState, compact: bool, hi
         hits.rows.push((base + lines.len(), key));
         if selected {
             sel_line = Some(lines.len());
-            lines.push(if color { format!("\x1b[1;7;{}m{row}\x1b[0m", if tagged { "33" } else { "36" }) } else { row });
+            lines.push(if color { format!("\x1b[1;7;{}{}m{row}\x1b[0m", if tagged { "33" } else { "36" }, highlight_bg()) } else { row });
         } else if tagged && color {
             lines.push(format!("\x1b[1m{row}\x1b[0m"));
         } else {

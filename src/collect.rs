@@ -46,6 +46,9 @@ pub struct Gpu {
     pub limit: Option<u32>,
     pub pcie_tx: Option<u32>, // KB/s
     pub pcie_rx: Option<u32>,
+    /// NVLink throughput per link in KiB/s: (transmit, receive), since the previous snapshot.
+    pub nvlink: Vec<(Option<f64>, Option<f64>)>,
+    nvlink_counters: Vec<Option<(u64, i64)>>,
 }
 
 impl Gpu {
@@ -123,7 +126,7 @@ impl Filters {
 #[derive(Clone, Copy, Default)]
 pub struct Opts {
     pub slow: bool,   // fan, temperature, P-state, ... (nvitop caches these for 5 s)
-    pub extras: bool, // encoder/decoder, PCIe, graphics/video clocks: only the exporter and the library API need them
+    pub extras: bool, // encoder/decoder, PCIe, NVLink, graphics/video clocks: only the exporter and the library API need them
 }
 
 /// All devices (physical + MIG children) in display order, restricted to `only` (physical indices) when given.
@@ -215,6 +218,8 @@ fn snapshot(nv: &Nvml, t: &Target, old: Option<&Gpu>, o: Opts) -> Gpu {
             limit: None,
             pcie_tx: None,
             pcie_rx: None,
+            nvlink: Vec::new(),
+            nvlink_counters: Vec::new(),
         }
     });
     if first || o.slow {
@@ -242,7 +247,14 @@ fn snapshot(nv: &Nvml, t: &Target, old: Option<&Gpu>, o: Opts) -> Gpu {
             (g.bar1_used, g.bar1_total) = (b.map(|b| b.used), b.map(|b| b.total));
         }
     }
-    let mem = nv.memory(h);
+    // Unified memory (GPU shares the host's RAM): report total and total - available, as nvitop does.
+    let mem = nv.memory(h).map(|m| {
+        if m.total > 0 {
+            return m;
+        }
+        let (total, available) = host::mem_total_available();
+        crate::nvml::Mem { total, free: available, used: total.saturating_sub(available) }
+    });
     let rates = nv.rates(h);
     g.mem_used = mem.map(|m| m.used);
     g.mem_total = mem.map(|m| m.total);
@@ -258,6 +270,19 @@ fn snapshot(nv: &Nvml, t: &Target, old: Option<&Gpu>, o: Opts) -> Gpu {
         g.vid_clk = nv.clock(h, 3);
         g.pcie_tx = nv.pcie_throughput(h, false);
         g.pcie_rx = nv.pcie_throughput(h, true);
+        let links = nv.nvlink_count(h);
+        if g.nvlink_counters.is_empty() && links > 0 {
+            g.nvlink_counters = nv.nvlink_counters(h, links);
+            std::thread::sleep(std::time::Duration::from_millis(20)); // the first reading needs an interval
+        }
+        let now = nv.nvlink_counters(h, links);
+        let rate = |i: usize| match (g.nvlink_counters.get(i).copied().flatten(), now.get(i).copied().flatten()) {
+            (Some((a, t0)), Some((b, t1))) if t1 > t0 && b >= a => Some(1e6 * (b - a) as f64 / (t1 - t0) as f64),
+            _ => None,
+        };
+        let n = now.len() / 2;
+        g.nvlink = (0..n).map(|i| (rate(i), rate(n + i))).collect();
+        g.nvlink_counters = now;
     }
     g
 }

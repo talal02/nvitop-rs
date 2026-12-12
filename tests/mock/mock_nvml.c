@@ -38,7 +38,9 @@ EXPORT int nvmlDeviceGetPciInfo_v3(dev d, pci_t *p) { memset(p, 0, sizeof *p); s
 typedef struct { unsigned long long total, free, used; } mem_t;
 EXPORT int nvmlDeviceGetMemoryInfo(dev d, mem_t *m) {
   unsigned long long G = 1ULL << 30; unsigned long long tot[] = {0, 40 * G, 48 * G, 20 * G, 10 * G};
-  m->total = tot[ID(d)]; m->used = (unsigned long long)(m->total * (0.2 + 0.6 * wave(5 + ID(d), ID(d)))); m->free = m->total - m->used; return OK; }
+  if (getenv("MOCK_UNIFIED") && ID(d) == 2) return NOT_SUPPORTED; // GPU 1 then has no memory of its own
+  m->total = tot[ID(d)]; m->used = (unsigned long long)(m->total * (0.2 + 0.6 * wave(5 + ID(d), ID(d)))); m->free = m->total - m->used;
+  m->used += 256ULL << 20; return OK; } // like a real v1, "used" includes what the driver reserves
 typedef struct { unsigned gpu, memory; } rates_t;
 EXPORT int nvmlDeviceGetUtilizationRates(dev d, rates_t *r) { if (IS_MIG(d)) return NOT_SUPPORTED;
   r->gpu = (unsigned)(100 * wave(3, ID(d))); r->memory = (unsigned)(60 * wave(4, ID(d))); return OK; }
@@ -94,6 +96,18 @@ EXPORT int nvmlDeviceGetPciInfo_v2(dev d, pci_t *p) { return nvmlDeviceGetPciInf
 EXPORT int nvmlDeviceGetComputeRunningProcesses_v2(dev d, unsigned *n, proc_t *p) { return fill(d, n, p, 0); }
 EXPORT int nvmlDeviceGetGraphicsRunningProcesses_v2(dev d, unsigned *n, proc_t *p) { return fill(d, n, p, 1); }
 typedef struct { unsigned version; unsigned long long total, reserved, free, used; } mem2_t;
-EXPORT int nvmlDeviceGetMemoryInfo_v2(dev d, mem2_t *m) { mem_t t; nvmlDeviceGetMemoryInfo(d, &t); m->total = t.total; m->free = t.free; m->used = t.used; m->reserved = 0; return OK; }
+EXPORT int nvmlDeviceGetMemoryInfo_v2(dev d, mem2_t *m) { mem_t t; int e = nvmlDeviceGetMemoryInfo(d, &t); if (e) return e;
+  m->reserved = 256ULL << 20; m->total = t.total; m->free = t.free; m->used = t.used - m->reserved; return OK; }
+// GPU 1 has two NVLinks whose counters grow at 100 MiB/s and 200 MiB/s (receive: twice that)
+typedef struct { unsigned field, scope; long long timestamp, latency; unsigned type, ret; unsigned long long value; } fv_t;
+EXPORT int nvmlDeviceGetFieldValues(dev d, int n, fv_t *v) {
+  for (int i = 0; i < n; i++) {
+    v[i].timestamp = (long long)(now() * 1e6); v[i].ret = OK;
+    if (ID(d) != 2) v[i].ret = NOT_SUPPORTED;
+    else if (v[i].field == 91) { v[i].type = 1; v[i].value = 2; }
+    else if (v[i].field == 138 || v[i].field == 139) { v[i].type = 3; v[i].value = (unsigned long long)(v[i].timestamp * 1e-6 * 102400 * (v[i].scope + 1) * (v[i].field - 137)); }
+    else v[i].ret = NOT_SUPPORTED;
+  }
+  return OK; }
 typedef struct { unsigned version; unsigned sensor; int temp; } temp_t;
 EXPORT int nvmlDeviceGetTemperatureV(dev d, temp_t *t) { if (IS_MIG(d)) return NOT_SUPPORTED; t->temp = 40 + (int)(30 * wave(7, ID(d))); return OK; }

@@ -31,4 +31,16 @@ has "$m" 'nvitop_info{cuda_driver_version="12.4",device_count="2",driver_version
 has "$m" 'gpu_memory_used_MiB{devicename="NVIDIA RTX A6000",hostname="testhost",index="1"'
 has "$m" 'index="0:1"'
 has "$m" 'process_gpu_memory_MiB'
+has "$m" 'gpu_nvlink_tx_throughput_MiBps{devicename="NVIDIA RTX A6000",hostname="testhost",index="1",link="0"'
+# 100 + 200 MiB/s over the two links, within timer jitter
+total=$(grep '^gpu_nvlink_total_tx_throughput_MiBps{.*index="1"' <<<"$m" | awk '{printf "%.0f", $NF}')
+[ "$total" -ge 290 ] && [ "$total" -le 310 ] || fail "NVLink total $total"
+# used memory excludes the driver's reserved 256 MiB (nvmlDeviceGetMemoryInfo_v2)
+u=$(grep '^gpu_memory_used_MiB{.*index="1"' <<<"$m" | awk '{printf "%.0f", $NF}')
+[ "$u" = 24576 ] || fail "used memory $u"
+# unified memory: a device without its own memory reports the host's
+out=$(MOCK_UNIFIED=1 "$BIN" -1 --width 79)
+kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+if [ "$kb" -lt $((20 * 1048576)) ]; then want=$(awk -v k="$kb" 'BEGIN {printf "%.0fMiB", k/1024}'); else want=$(awk -v k="$kb" 'BEGIN {printf "%.2fGiB", k/1048576}'); fi
+has "$out" "/ $want"
 echo "smoke: ok"

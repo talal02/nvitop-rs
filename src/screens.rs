@@ -70,6 +70,8 @@ pub struct TreeRow {
     pub gpu: bool,
     pub fixed: String, // columns up to COMMAND
     pub cmd: String,   // tree prefix + command, the part that scrolls horizontally
+    pub user: String,
+    pub command: String,
 }
 
 /// Ancestors of every GPU process, merged into a forest (children sorted by PID) and flattened with box-drawing prefixes.
@@ -135,6 +137,8 @@ pub fn tree_rows(f: &Frame, hs: &mut host::Host) -> (String, Vec<TreeRow>) {
                 None => (NA.to_string(), "0.0".into(), "0.0".into(), NA.to_string(), "No Such Process".to_string()),
             };
             TreeRow {
+                user: user.clone(),
+                command: cmd.clone(),
                 pid,
                 gpu: gpu_dev.contains_key(&pid),
                 fixed: format!("{:>5}  {}  {}  {:>4}  {:>4}  {:>4}  {:>8}  ", pid, ljust(&user, uw), rjust(&dev, dw), nlwp, cpu, mem, time),
@@ -148,15 +152,24 @@ pub fn tree_rows(f: &Frame, hs: &mut host::Host) -> (String, Vec<TreeRow>) {
 // ---------------------------------------------------------------------------------------------------------------------
 // environment
 
-pub fn environ_lines(p: &Proc, color: bool) -> Vec<String> {
-    let ty = match p.ty {
-        "C" => "Compute",
-        "G" => "Graphics",
-        _ => "Mixed",
+pub fn environ_header(pid: u32, user: &str, ty: Option<&str>, command: &str) -> String {
+    let kind = match ty {
+        Some("C") => "GPU: Compute",
+        Some("G") => "GPU: Graphics",
+        Some(_) => "GPU: Mixed",
+        None => "Host",
     };
-    let mut v = vec![format!("Environment of process {} ({}@GPU: {}): {}", p.pid, p.user, ty, if p.noperm || p.gone { NA } else { &p.command }), String::new()];
-    match host::environ(p.pid) {
-        Ok(env) => v.extend(env.into_iter().map(|(k, val)| format!("{}={}", paint(&k, "1;36", color), val))),
+    format!("Environment of process {pid} ({user}@{kind}): {command}")
+}
+
+/// Header, a blank line, then `KEY=value` sorted by name.
+pub fn environ_lines(pid: u32, header: String, color: bool) -> Vec<String> {
+    let mut v = vec![header, String::new()];
+    match host::environ(pid) {
+        Ok(mut env) => {
+            env.sort();
+            v.extend(env.into_iter().map(|(k, val)| format!("{}={}", paint(&host::printable(&k), "1;36", color), host::printable(&val))));
+        }
         Err(_) => v.push("Could not read process environment.".to_string()),
     }
     v
@@ -195,7 +208,8 @@ impl Metrics {
         self.sm.add(p.and_then(|p| p.sm).map(f64::from));
     }
 
-    pub fn lines(&self, p: &Proc, user_host: &str, width: usize, rows: usize, color: bool) -> Vec<String> {
+    /// `codes`: the process's device colours from `ui::dev_codes` (name, GPU memory level, utilisation level).
+    pub fn lines(&self, p: &Proc, user_host: &str, width: usize, rows: usize, codes: [&str; 3], color: bool) -> Vec<String> {
         let width = width.max(79);
         let (lw, rw) = ((width - 3) / 2, width - 3 - (width - 3) / 2);
         let total_h = rows.saturating_sub(8).max(6);
@@ -236,16 +250,21 @@ impl Metrics {
         }
         let x = 1 + len(&fields) + 2;
         let (mut head_line, mut row) = (header, fields);
+        let mut visible = len(&row); // without the colour codes the command may get
         if fits && x + 4 < width - 2 {
             let room = width - x - 2;
             head_line = format!("{head_line}  {}", ljust(&cut_string("COMMAND", room, "..", false), room));
             let cmd = ljust(&cut_string(&p.command, room, "..", false), room);
+            visible += 2 + len(&cmd);
             row = format!("{row}  {}", if p.gone { paint(&cmd, "31", color) } else if p.noperm { paint(&cmd, "33", color) } else { cmd });
         }
         out.push(format!("│{}│", ljust(&head_line, width - 2)));
         out.push(format!("╞{}╡", "═".repeat(width - 2)));
-        let pad = width - 2 - len(&row);
-        out.push(format!("│{row}{}│", " ".repeat(pad)));
+        let pad = (width - 2).saturating_sub(visible);
+        // the device column takes the device's load colour
+        let head: String = row.chars().take(4).collect();
+        let rest: String = row.chars().skip(4).collect();
+        out.push(format!("│{}{rest}{}│", paint(&head, codes[0], color), " ".repeat(pad)));
         out.push(format!("╞{}╤{}╡", "═".repeat(lw), "═".repeat(rw)));
 
         let total_host_h = bytes2human(Some(self.total_host), 1);
@@ -293,6 +312,16 @@ impl Metrics {
             }).collect()
         };
         let (cpu_b, gmem_b, hmem_b, sm_b) = (block(&panels[0]), block(&panels[1]), block(&panels[2]), block(&panels[3]));
+        // CPU cyan, host memory magenta, GPU graphs by load level (or a gradient per row with --colorful)
+        let tint = |block: Vec<String>, code: &dyn Fn(usize) -> String| -> Vec<String> {
+            block.into_iter().enumerate().map(|(y, s)| paint_braille(&s, &code(y), color)).collect()
+        };
+        let gradient = crate::ui::colorful();
+        let row_scale = |g: &Graph, h: usize| g.bound / g.max_bound / h.saturating_sub(1).max(1) as f64;
+        let cpu_b = tint(cpu_b, &|_| "36".into());
+        let hmem_b = tint(hmem_b, &|_| "35".into());
+        let gmem_b = tint(gmem_b, &|y| if gradient { crate::ui::spectrum(upper.saturating_sub(y + 1) as f64 * row_scale(&self.gpu_mem, upper)) } else { codes[1].into() });
+        let sm_b = tint(sm_b, &|y| if gradient { crate::ui::spectrum(y as f64 * row_scale(&self.sm, lower)) } else { codes[2].into() });
         // blocks carry their own left border character; join: left block, right block, closing border
         for (l, r) in cpu_b.iter().zip(&gmem_b) {
             out.push(format!("{}{}│", l, r));
@@ -309,6 +338,39 @@ impl Metrics {
     }
 }
 
+/// Colour the braille (graph) characters of a line, leaving borders and labels alone.
+fn paint_braille(s: &str, code: &str, on: bool) -> String {
+    if !on {
+        return s.to_string();
+    }
+    let (mut out, mut inside) = (String::new(), false);
+    for c in s.chars() {
+        let braille = ('\u{2800}'..='\u{28ff}').contains(&c);
+        if braille != inside {
+            out += &if braille { format!("\x1b[{code}m") } else { "\x1b[0m".into() };
+            inside = braille;
+        }
+        out.push(c);
+    }
+    if inside {
+        out += "\x1b[0m";
+    }
+    out
+}
+
 fn r1(x: f64) -> f64 {
     (x * 10.0).round_ties_even() / 10.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A red (gone) or yellow (no permission) command once underflowed the padding and panicked.
+    #[test]
+    fn metrics_of_a_gone_process() {
+        let p = Proc { dev: (0, None), pid: 7, ty: "C", mem: None, sm: None, mem_util: None, enc: None, dec: None, user: "N/A".into(), cpu: 0.0, mem_pct: 0.0, rss: 0, secs: None, command: "No Such Process".into(), noperm: false, gone: true };
+        let lines = Metrics::new(((0, None), 7), 1 << 30, None).lines(&p, "me@host", 130, 30, ["31", "32", "33"], true);
+        assert!(lines.iter().any(|l| l.contains("No Such Process")));
+    }
 }

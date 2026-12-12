@@ -1,6 +1,7 @@
 //! The live monitor: refresh loop, key / mouse handling and drawing of the main screen and the
 //! help / tree / environment / metrics screens.
 use crate::collect::{collect, Ctx, Filters, Frame, Gpu, Opts as CollectOpts, Target};
+use crate::dialog::{Choice, Dialog, Sig};
 use crate::fmt::*;
 use crate::host;
 use crate::nvml::Nvml;
@@ -26,13 +27,6 @@ enum Screen {
     Metrics,
 }
 
-#[derive(Clone, Copy)]
-enum Sig {
-    Int,
-    Term,
-    Kill,
-}
-
 enum Act {
     Quit,
     Redraw,
@@ -47,7 +41,8 @@ struct App {
     frame: Frame,
     hist: Hist,
     status: String,
-    pending: Option<(Vec<u32>, Sig)>,
+    dialog: Option<Dialog>,
+    size: (usize, usize),
     chord_o: bool,
     top: usize,
     hits: Hits,
@@ -59,6 +54,9 @@ struct App {
     env_top: usize,
     env_hoff: usize,
     env_key: Option<Sel>,
+    env_pid: u32,
+    env_from: Screen,
+    help_from: Screen,
     metrics: Option<Metrics>,
     last_click: Option<(Instant, usize)>,
 }
@@ -103,15 +101,23 @@ impl App {
         } else if pids.is_empty() {
             self.status = " Select a process first (Up/Down).".into();
         } else {
-            let (verb, what) = match sig {
-                Sig::Int => ("Interrupt", "SIGINT"),
-                Sig::Term => ("Terminate", "SIGTERM"),
-                Sig::Kill => ("Kill", "SIGKILL"),
-            };
-            let cmd = self.frame.procs.iter().find(|p| p.pid == pids[0]).filter(|_| pids.len() == 1).map(|p| format!(" ({})", cut_string(&p.command, 40, "..", false))).unwrap_or_default();
-            self.status = format!(" {verb} {} ({what}){cmd}? [y/N]", if pids.len() == 1 { format!("process {}", pids[0]) } else { format!("{} processes", pids.len()) });
-            self.pending = Some((pids, sig));
+            let user = |pid: u32| self.frame.procs.iter().find(|p| p.pid == pid).map(|p| p.user.clone()).or_else(|| self.tree.1.iter().find(|r| r.pid == pid).map(|r| r.user.clone())).unwrap_or_else(|| NA.into());
+            let targets: Vec<(u32, String)> = pids.iter().map(|&p| (p, user(p))).collect();
+            self.dialog = Some(Dialog::new(&targets, sig));
         }
+    }
+
+    fn answer(&mut self, choice: Choice) -> Act {
+        match choice {
+            Choice::Open => {}
+            Choice::Cancel => self.dialog = None,
+            Choice::Send(sig) => {
+                if let Some(d) = self.dialog.take() {
+                    self.do_signal(&d.pids, sig);
+                }
+            }
+        }
+        Act::Redraw
     }
 
     fn do_signal(&mut self, pids: &[u32], sig: Sig) {
@@ -135,20 +141,18 @@ impl App {
     }
 
     fn key(&mut self, k: Key, rows: usize) -> Act {
-        if let Some((pids, sig)) = self.pending.take() {
-            if k == Key::Char('y') || k == Key::Char('Y') {
-                self.do_signal(&pids, sig);
-            } else {
-                self.status.clear();
-            }
-            return Act::Redraw;
+        if let Some(d) = &mut self.dialog {
+            let choice = d.key(k);
+            return self.answer(choice);
         }
         self.status.clear();
         match self.screen {
-            Screen::Help => {
-                self.screen = Screen::Main;
+            Screen::Help => self.go_back(self.help_from),
+            Screen::Tree | Screen::Environ | Screen::Metrics if matches!(k, Key::Char('h' | '?')) => {
+                (self.help_from, self.screen) = (self.screen, Screen::Help);
                 Act::Refresh
             }
+            Screen::Tree | Screen::Metrics if k == Key::Char('e') => self.show_environ(),
             Screen::Main => self.key_main(k, rows),
             Screen::Tree => self.key_tree(k, rows),
             Screen::Environ => self.key_environ(k, rows),
@@ -182,7 +186,7 @@ impl App {
                 self.ask_signal(t, Sig::Int);
             }
             Key::Char('q' | 'Q') => return Act::Quit,
-            Key::Char('h' | '?') => self.screen = Screen::Help,
+            Key::Char('h' | '?') => (self.help_from, self.screen) = (Screen::Main, Screen::Help),
             Key::Char('a') => self.st.mode_idx = 0,
             Key::Char('f') => self.st.mode_idx = 1,
             Key::Char('c') => self.st.mode_idx = 2,
@@ -233,18 +237,11 @@ impl App {
                 let t = self.targets();
                 self.ask_signal(t, Sig::Term);
             }
-            Key::Char('K') => {
+            Key::Char('K' | 'k') => {
                 let t = self.targets();
                 self.ask_signal(t, Sig::Kill);
             }
-            Key::Char('e') => match self.st.sel.and_then(|s| self.proc(s)) {
-                Some(p) => {
-                    self.env = screens::environ_lines(p, true);
-                    (self.env_top, self.env_hoff, self.env_key, self.screen) = (0, 0, self.st.sel, Screen::Environ);
-                    return Act::Refresh;
-                }
-                None => self.status = " Select a process first (Up/Down).".into(),
-            },
+            Key::Char('e') => return self.show_environ(),
             Key::Char('t') => {
                 self.tree_sel = self.st.sel.map(|s| s.1);
                 (self.tree_top, self.tree_hoff, self.screen) = (0, 0, Screen::Tree);
@@ -265,6 +262,36 @@ impl App {
         Act::Redraw
     }
 
+    /// Return from help or the environment view to the screen it was opened from.
+    fn go_back(&mut self, to: Screen) -> Act {
+        self.screen = if to == Screen::Metrics && self.metrics.is_none() { Screen::Main } else { to };
+        Act::Refresh
+    }
+
+    /// `e`: the environment of the process selected on the current screen.
+    fn show_environ(&mut self) -> Act {
+        let target = if self.screen == Screen::Tree {
+            self.tree_sel.and_then(|pid| self.tree.1.iter().find(|r| r.pid == pid)).map(|r| {
+                let p = self.frame.procs.iter().find(|p| p.pid == r.pid);
+                (r.pid, screens::environ_header(r.pid, &r.user, p.map(|p| p.ty), &r.command), p.map(|p| (p.dev, p.pid)))
+            })
+        } else {
+            let key = if self.screen == Screen::Metrics { self.metrics.as_ref().map(|m| m.key) } else { self.st.sel };
+            key.and_then(|k| self.proc(k)).map(|p| {
+                let command = if p.noperm || p.gone { NA } else { &p.command };
+                (p.pid, screens::environ_header(p.pid, &p.user, Some(p.ty), command), key)
+            })
+        };
+        let Some((pid, header, key)) = target else {
+            self.status = " Select a process first (Up/Down).".into();
+            return Act::Redraw;
+        };
+        self.env = screens::environ_lines(pid, header, true);
+        (self.env_top, self.env_hoff, self.env_pid, self.env_key) = (0, 0, pid, key);
+        (self.env_from, self.screen) = (self.screen, Screen::Environ);
+        Act::Refresh
+    }
+
     fn key_tree(&mut self, k: Key, rows: usize) -> Act {
         let pids: Vec<u32> = self.tree.1.iter().map(|r| r.pid).collect();
         let pos = self.tree_sel.and_then(|s| pids.iter().position(|&p| p == s));
@@ -281,7 +308,8 @@ impl App {
         };
         let page = rows.saturating_sub(2).max(1) as isize;
         match k {
-            Key::Ctrl('c') | Key::Char('q' | 'Q' | 't') => {
+            Key::Ctrl('c') if self.tree_sel.is_none() => return Act::Quit,
+            Key::Char('q' | 'Q' | 't') => {
                 self.screen = Screen::Main;
                 return Act::Refresh;
             }
@@ -293,9 +321,9 @@ impl App {
             Key::Left => self.tree_hoff = self.tree_hoff.saturating_sub(2),
             Key::Right => self.tree_hoff += 2,
             Key::Ctrl('a') | Key::Char('^') => self.tree_hoff = 0,
-            Key::Char('I') | Key::Char('T') | Key::Char('K') => {
+            Key::Ctrl('c') | Key::Char('I' | 'T' | 'K' | 'k') if k != Key::Ctrl('c') || self.tree_sel.is_some() => {
                 let sig = match k {
-                    Key::Char('I') => Sig::Int,
+                    Key::Char('I') | Key::Ctrl('c') => Sig::Int,
                     Key::Char('T') => Sig::Term,
                     _ => Sig::Kill,
                 };
@@ -310,15 +338,8 @@ impl App {
     fn key_environ(&mut self, k: Key, rows: usize) -> Act {
         let page = rows.saturating_sub(2).max(1);
         match k {
-            Key::Ctrl('c') | Key::Char('q' | 'Q') | Key::Esc => {
-                self.screen = Screen::Main;
-                return Act::Refresh;
-            }
-            Key::Char('r' | 'R') | Key::Ctrl('r') | Key::F5 => {
-                if let Some(p) = self.env_key.and_then(|s| self.proc(s)) {
-                    self.env = screens::environ_lines(p, true);
-                }
-            }
+            Key::Ctrl('c') | Key::Char('e' | 'q' | 'Q') | Key::Esc => return self.go_back(self.env_from),
+            Key::Char('r' | 'R') | Key::Ctrl('r') | Key::F5 => self.env = screens::environ_lines(self.env_pid, self.env[0].clone(), true),
             Key::Up | Key::BackTab => self.env_top = self.env_top.saturating_sub(1),
             Key::Down | Key::Tab => self.env_top += 1,
             Key::PageUp | Key::Char('[') => self.env_top = self.env_top.saturating_sub(page),
@@ -334,6 +355,20 @@ impl App {
     }
 
     fn mouse(&mut self, m: Mouse, rows: usize) -> Act {
+        if let Some(d) = &mut self.dialog {
+            let choice = match m.kind {
+                MouseKind::Click => d.click(m.x as usize, m.y as usize, self.size.0, self.size.1),
+                MouseKind::ScrollUp | MouseKind::ScrollLeft => {
+                    d.step(-1);
+                    Choice::Open
+                }
+                _ => {
+                    d.step(1);
+                    Choice::Open
+                }
+            };
+            return self.answer(choice);
+        }
         if self.screen != Screen::Main {
             let k = match m.kind {
                 MouseKind::ScrollUp => Key::Up,
@@ -407,7 +442,7 @@ impl App {
             }
         }
         if self.screen == Screen::Environ && self.env_key.is_some_and(|k| !alive(&k)) {
-            self.screen = Screen::Main;
+            let _ = self.go_back(self.env_from);
         }
     }
 
@@ -416,7 +451,10 @@ impl App {
         let mut view: Vec<String> = match self.screen {
             Screen::Help => screens::help_lines(self.cfg.readonly, true),
             Screen::Metrics => match self.metrics.as_ref().and_then(|m| self.proc(m.key).map(|p| (m, p))) {
-                Some((m, p)) => m.lines(p, &format!("{}@{}", ctx.user, ctx.hostname), cols, rows, true),
+                Some((m, p)) => {
+                    let codes = self.frame.gpus.iter().find(|g| g.id() == p.dev).map_or(["", "", ""], ui::dev_codes);
+                    m.lines(p, &format!("{}@{}", ctx.user, ctx.hostname), cols, rows, codes, true)
+                }
                 None => Vec::new(),
             },
             Screen::Tree => self.tree_lines(rows, cols),
@@ -428,7 +466,8 @@ impl App {
                 v
             }
             Screen::Main => {
-                let o = Opts { width: cols.max(79), color: true, monitor: true, rows, ascii: self.cfg.ascii };
+                let hint = !self.cfg.readonly && (self.st.sel.is_some() || !self.st.tagged.is_empty());
+                let o = Opts { width: cols.max(79), color: true, monitor: true, rows, ascii: self.cfg.ascii, hint };
                 let r = ui::render(&self.frame, ctx, &o, &self.st, Some(&self.hist));
                 self.hits = r.hits;
                 let total = r.lines.len();
@@ -441,6 +480,10 @@ impl App {
                 r.lines.into_iter().skip(self.top).take(rows).collect()
             }
         };
+        self.size = (cols, rows);
+        if let Some(d) = &self.dialog {
+            d.overlay(&mut view, cols, rows);
+        }
         if !self.status.is_empty() {
             let s = format!("\x1b[1m{}\x1b[0m", self.status);
             if view.len() >= rows {
@@ -470,7 +513,7 @@ impl App {
             let line: String = format!("{}{}", r.fixed, cmd).chars().take(cols).collect();
             let _ = fixed_w;
             v.push(if self.tree_sel == Some(r.pid) {
-                format!("\x1b[1;7;36m{}\x1b[0m", ljust(&line, cols))
+                format!("\x1b[1;7;36{}m{}\x1b[0m", ui::highlight_bg(), ljust(&line, cols))
             } else if r.gpu {
                 line
             } else {
@@ -504,6 +547,24 @@ fn scroll_ansi(s: &str, n: usize) -> String {
     out
 }
 
+/// Cut to `n` visible characters, keeping the colour codes: a line that wraps can scroll the whole screen.
+// shortcut: double-width (CJK) characters count as one column; measure widths if they show up in practice.
+fn clip_ansi(s: &str, n: usize) -> &str {
+    let (mut seen, mut esc) = (0, false);
+    for (i, c) in s.char_indices() {
+        if esc {
+            esc = !c.is_ascii_alphabetic();
+        } else if c == '\x1b' {
+            esc = true;
+        } else if seen == n {
+            return &s[..i];
+        } else {
+            seen += 1;
+        }
+    }
+    s
+}
+
 struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
@@ -522,7 +583,7 @@ fn present(lines: Vec<String>, cols: u16, rows: u16, shown: &mut Vec<String>, si
     }
     for (y, l) in lines.iter().enumerate() {
         if shown.get(y) != Some(l) {
-            let _ = write!(buf, "\x1b[{};1H{l}\x1b[0m\x1b[K", y + 1);
+            let _ = write!(buf, "\x1b[{};1H{}\x1b[0m\x1b[K", y + 1, clip_ansi(l, cols as usize));
         }
     }
     if lines.len() < shown.len() {
@@ -555,7 +616,7 @@ pub fn run(nv: &Nvml, devs: &[Target], ctx: &Ctx, hs: &mut host::Host, cfg: Conf
         frame: empty,
         hist: Hist::new(devs.len()),
         status: String::new(),
-        pending: None,
+        dialog: None, size: (80, 24),
         chord_o: false,
         top: 0,
         hits: Hits::default(),
@@ -567,6 +628,9 @@ pub fn run(nv: &Nvml, devs: &[Target], ctx: &Ctx, hs: &mut host::Host, cfg: Conf
         env_top: 0,
         env_hoff: 0,
         env_key: None,
+        env_pid: 0,
+        env_from: Screen::Main,
+        help_from: Screen::Main,
         metrics: None,
         last_click: None,
     };
@@ -623,5 +687,14 @@ impl App {
         if self.screen == Screen::Tree {
             self.tree = screens::tree_rows(&self.frame, hs);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn long_lines_are_cut_but_colours_kept() {
+        assert_eq!(super::clip_ansi("\x1b[31mabc\x1b[0mdef", 4), "\x1b[31mabc\x1b[0md");
+        assert_eq!(super::clip_ansi("ab", 4), "ab");
     }
 }

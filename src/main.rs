@@ -37,6 +37,13 @@ fn nums<T: std::str::FromStr>(v: Vec<String>, flag: &str) -> Vec<T> {
     v.iter().map(|s| s.parse().unwrap_or_else(|_| die(&format!("invalid value {s:?} for {flag}")))).collect()
 }
 
+fn env_thresholds(name: &str) -> Option<(u32, u32)> {
+    let v = std::env::var(name).ok()?;
+    let (a, b) = v.split_once(',')?;
+    let (a, b): (u32, u32) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+    (a > 0 && b < 100 && a < b).then_some((a, b))
+}
+
 const HELP: &str = "usage: nvitop-rs [-h] [-V] [-1 | -m [{auto,full,compact}]] [--interval SEC] [--readonly] [-U]
                  [--force-color] [--colorful] [--light]
                  [--gpu-util-thresh th1 th2] [--mem-util-thresh th1 th2]
@@ -54,16 +61,22 @@ const HELP: &str = "usage: nvitop-rs [-h] [-V] [-1 | -m [{auto,full,compact}]] [
   -c/-C, -g/-G          only processes with compute / only compute / graphics / only graphics contexts
   -u [USER...]          only processes of these users (default: you);  -p PID...: only these PIDs
   --gpu-util-thresh, --mem-util-thresh   loading-intensity thresholds (default 10 75 / 10 80)
-  --colorful, --light   accepted for compatibility, no effect
+  --colorful            spectrum-like bar charts and graphs;  --light: readable highlights on light terminals
+environment:
+  NVITOP_MONITOR_MODE   comma list of auto|full|compact, readonly, colorful|plain, light|dark
+  NVITOP_GPU_UTILIZATION_THRESHOLDS, NVITOP_MEMORY_UTILIZATION_THRESHOLDS   e.g. 10,75
+  NO_COLOR, FORCE_COLOR  colour of the one-shot output
 ";
 
 struct Args {
     once: bool,
-    monitor: Option<Mode>,
+    monitor: Option<Option<Mode>>,
     interval: f64,
     ascii: bool,
     force_color: bool,
     readonly: bool,
+    colorful: bool,
+    light: bool,
     only: Option<Vec<u32>>,
     only_visible: bool,
     filters: Filters,
@@ -74,17 +87,18 @@ struct Args {
 }
 
 fn parse_args(raw: Vec<String>) -> Args {
-    let mut a = Args { once: false, monitor: None, interval: 2.0, ascii: false, force_color: false, readonly: false, only: None, only_visible: false, filters: Filters::default(), width: None, bench: None, gpu_th: (10, 75), mem_th: (10, 80) };
+    let mut a = Args { once: false, monitor: None, interval: 2.0, ascii: false, force_color: false, readonly: false, colorful: false, light: false, only: None, only_visible: false, filters: Filters::default(), width: None, bench: None, gpu_th: env_thresholds("NVITOP_GPU_UTILIZATION_THRESHOLDS").unwrap_or((10, 75)), mem_th: env_thresholds("NVITOP_MEMORY_UTILIZATION_THRESHOLDS").unwrap_or((10, 80)) };
     let mut it = raw.into_iter().peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-1" | "--once" => a.once = true,
             "-m" | "--monitor" => {
+                // without a mode word, NVITOP_MONITOR_MODE decides
                 a.monitor = Some(match it.peek().map(String::as_str) {
-                    Some("full") => Mode::Full,
-                    Some("compact") => Mode::Compact,
-                    Some("auto") => Mode::Auto,
-                    _ => Mode::Auto,
+                    Some("full") => Some(Mode::Full),
+                    Some("compact") => Some(Mode::Compact),
+                    Some("auto") => Some(Mode::Auto),
+                    _ => None,
                 });
                 if matches!(it.peek().map(String::as_str), Some("full" | "compact" | "auto")) {
                     it.next();
@@ -92,7 +106,8 @@ fn parse_args(raw: Vec<String>) -> Args {
             }
             "-U" | "--no-unicode" | "--ascii" => a.ascii = true,
             "--force-color" => a.force_color = true,
-            "--colorful" | "--light" => {}
+            "--colorful" => a.colorful = true,
+            "--light" => a.light = true,
             "--readonly" => a.readonly = true,
             "--interval" => a.interval = one::<f64>(&mut it, "--interval").max(0.25),
             "--gpu-util-thresh" | "--mem-util-thresh" => {
@@ -149,7 +164,17 @@ fn main() {
     let t0 = Instant::now();
     let mut args = parse_args(raw);
     ui::set_thresholds(args.gpu_th, args.mem_th);
+    // NVITOP_MONITOR_MODE supplies defaults; command-line flags win.
+    let env_mode = std::env::var("NVITOP_MONITOR_MODE").unwrap_or_default().to_lowercase();
+    let in_env = |w: &str| env_mode.split(',').any(|t| t.trim() == w);
+    args.readonly |= in_env("readonly");
+    let env_layout = match (in_env("auto"), in_env("full"), in_env("compact")) {
+        (false, true, false) => Mode::Full,
+        (false, false, true) => Mode::Compact,
+        _ => Mode::Auto,
+    };
     let tty = std::io::stdout().is_terminal();
+    let color = args.force_color || std::env::var_os("FORCE_COLOR").is_some() || (tty && std::env::var_os("NO_COLOR").is_none());
     term::init_output();
     let cpu0 = host::cpu_sample();
     // Building the host side (user list, hostname) overlaps with the ~40 ms NVML driver initialisation.
@@ -185,7 +210,9 @@ fn main() {
         return;
     }
     if monitor {
-        let cfg = Config { interval: args.interval, ascii: args.ascii, readonly: args.readonly, mode: args.monitor.unwrap_or(Mode::Auto), filters };
+        ui::set_theme(args.colorful || (in_env("colorful") && !in_env("plain")), args.light || (in_env("light") && !in_env("dark")));
+        let mode = args.monitor.flatten().unwrap_or(env_layout);
+        let cfg = Config { interval: args.interval, ascii: args.ascii, readonly: args.readonly, mode, filters };
         monitor::run(&nv, &devs, &ctx, &mut hs, cfg, cpu0);
         return;
     }
@@ -196,7 +223,7 @@ fn main() {
     }
     frame.cpu = host::cpu_percent(cpu0, host::cpu_sample());
     let width = if let Some(w) = args.width.take() { w.max(79) } else if tty { term::size().map_or(79, |(w, _)| (w as usize).clamp(79, 140)) } else { 79 };
-    let lines = ui::render_once(&frame, &ctx, width, tty || args.force_color);
+    let lines = ui::render_once(&frame, &ctx, width, color);
     let lines: Vec<String> = if args.ascii { lines.iter().map(|l| ascii(l)).collect() } else { lines };
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{}", lines.join("\n"));

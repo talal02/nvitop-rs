@@ -102,6 +102,32 @@ pub struct Sample {
     pub dec: c_uint,
 }
 
+/// `nvmlMemory_v2_t`: unlike v1, `used` does not include the driver's `reserved` part.
+#[repr(C)]
+pub struct MemV2 {
+    version: c_uint,
+    total: u64,
+    reserved: u64,
+    free: u64,
+    used: u64,
+}
+
+/// `nvmlFieldValue_t`; `value` is a union, read here as its widest (64-bit) member.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct FieldValue {
+    field: c_uint,
+    scope: c_uint,
+    timestamp: i64,
+    latency: i64,
+    value_type: c_uint,
+    ret: c_uint,
+    value: u64,
+}
+const FI_NVLINK_LINK_COUNT: c_uint = 91;
+const FI_NVLINK_DATA_TX: c_uint = 138; // KiB since boot; scope = link
+const FI_NVLINK_DATA_RX: c_uint = 139;
+
 type F<A> = unsafe extern "C" fn(Dev, A) -> c_int;
 type ProcFn = unsafe extern "C" fn(Dev, *mut c_uint, *mut ProcInfo) -> c_int;
 
@@ -115,6 +141,7 @@ pub struct Nvml {
     name: unsafe extern "C" fn(Dev, *mut c_char, c_uint) -> c_int,
     pci: F<*mut Pci>,
     mem: F<*mut Mem>,
+    mem_v2: Option<F<*mut MemV2>>,
     rates: F<*mut Rates>,
     clock: unsafe extern "C" fn(Dev, c_uint, *mut c_uint) -> c_int,
     fan: F<*mut c_uint>,
@@ -141,6 +168,7 @@ pub struct Nvml {
     gi_id: Option<F<*mut c_uint>>,
     ci_id: Option<F<*mut c_uint>>,
     bar1: Option<F<*mut Bar1>>,
+    field_values: Option<unsafe extern "C" fn(Dev, c_int, *mut FieldValue) -> c_int>,
 }
 
 #[repr(C)]
@@ -184,6 +212,7 @@ impl Nvml {
                 name: s!(b"nvmlDeviceGetName\0"),
                 pci: s!(b"nvmlDeviceGetPciInfo_v3\0"),
                 mem: s!(b"nvmlDeviceGetMemoryInfo\0"),
+                mem_v2: o!(b"nvmlDeviceGetMemoryInfo_v2\0"),
                 rates: s!(b"nvmlDeviceGetUtilizationRates\0"),
                 clock: s!(b"nvmlDeviceGetClockInfo\0"),
                 fan: s!(b"nvmlDeviceGetFanSpeed\0"),
@@ -219,6 +248,7 @@ impl Nvml {
                 gi_id: o!(b"nvmlDeviceGetGpuInstanceId\0"),
                 ci_id: o!(b"nvmlDeviceGetComputeInstanceId\0"),
                 bar1: o!(b"nvmlDeviceGetBAR1MemoryInfo\0"),
+                field_values: o!(b"nvmlDeviceGetFieldValues\0"),
                 _lib: lib,
             };
             match init() {
@@ -251,8 +281,21 @@ impl Nvml {
         let _ = &p.legacy;
         (unsafe { (self.pci)(d, &mut p) } == 0).then(|| cstr(&p.bus_id))
     }
+    /// `total == 0` means NVML has no GPU memory to report (unified-memory devices such as DGX Spark).
     pub fn memory(&self, d: Dev) -> Option<Mem> {
-        get(|p| unsafe { (self.mem)(d, p) })
+        if let Some(f) = self.mem_v2 {
+            let version = std::mem::size_of::<MemV2>() as c_uint | (2 << 24);
+            let mut m = MemV2 { version, total: 0, reserved: 0, free: 0, used: 0 };
+            if unsafe { f(d, &mut m) } == 0 {
+                return Some(Mem { total: m.total, free: m.free, used: m.used });
+            }
+        }
+        let mut m = Mem::default();
+        match unsafe { (self.mem)(d, &mut m) } {
+            0 => Some(m),
+            3 => Some(Mem::default()), // NVML_ERROR_NOT_SUPPORTED
+            _ => None,
+        }
     }
     pub fn rates(&self, d: Dev) -> Option<Rates> {
         get(|p| unsafe { (self.rates)(d, p) })
@@ -311,6 +354,30 @@ impl Nvml {
     pub fn pcie_throughput(&self, d: Dev, rx: bool) -> Option<u32> {
         let mut v = 0;
         (unsafe { self.pcie?(d, rx as c_uint, &mut v) } == 0).then_some(v)
+    }
+    /// `(value, timestamp in us)` per `(field, scope)`, `None` where the driver reports an error.
+    fn field_values(&self, d: Dev, fields: &[(c_uint, c_uint)]) -> Vec<Option<(u64, i64)>> {
+        let Some(f) = self.field_values else { return Vec::new() };
+        // one spare entry: some drivers write past the count on NVLink queries (nvitop 1.7.2 guards the same way)
+        let mut buf = vec![FieldValue { ret: 2, ..Default::default() }; fields.len() + 1];
+        for (v, &(field, scope)) in buf.iter_mut().zip(fields) {
+            (v.field, v.scope) = (field, scope);
+        }
+        if unsafe { f(d, fields.len() as c_int, buf.as_mut_ptr()) } != 0 {
+            return Vec::new();
+        }
+        buf[..fields.len()]
+            .iter()
+            .map(|v| (v.ret == 0).then(|| (if v.value_type == 1 { v.value & 0xffff_ffff } else { v.value }, v.timestamp)))
+            .collect()
+    }
+    pub fn nvlink_count(&self, d: Dev) -> u32 {
+        self.field_values(d, &[(FI_NVLINK_LINK_COUNT, 0)]).first().copied().flatten().map_or(0, |v| (v.0 as u32).min(64))
+    }
+    /// Data counters: all links' TX, then all links' RX.
+    pub fn nvlink_counters(&self, d: Dev, links: u32) -> Vec<Option<(u64, i64)>> {
+        let fields: Vec<_> = (0..links).map(|i| (FI_NVLINK_DATA_TX, i)).chain((0..links).map(|i| (FI_NVLINK_DATA_RX, i))).collect();
+        if fields.is_empty() { Vec::new() } else { self.field_values(d, &fields) }
     }
     pub fn bar1(&self, d: Dev) -> Option<Bar1> {
         let mut b = Bar1::default();
